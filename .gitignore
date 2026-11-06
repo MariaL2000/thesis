@@ -15,3 +15,6 @@ data/Secuencias/
 # Archivos del sistema
 .DS_Store
 .env
+
+FTP_download/
+FTP_download.tar.gz
