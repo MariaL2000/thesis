@@ -36,8 +36,13 @@ IO_CHUNK_BYTES = 1024 * 1024  # 1 MB
 
 # Etiquetado ML
 LABEL_SOURCE_EVIDENCE = "evidence"
+LABEL_SOURCE_DEGRADOME = "degradome"
+LABEL_SOURCE_COMPUTATIONAL = "computational_prediction"
 LABEL_SOURCE_SYNTHETIC_NEGATIVE = "synthetic_negative"
 LABEL_SOURCE_UNLABELED = "unlabeled"
+
+# Dataset PmiREN (offline, compacto en disco)
+PMIREN_DATASET_DIR = DATA_DIR / "pmiren_dataset"
 
 
 def user_dir(user_id: int) -> Path:

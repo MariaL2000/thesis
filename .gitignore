@@ -18,3 +18,6 @@ data/Secuencias/
 
 FTP_download/
 FTP_download.tar.gz
+
+# Dataset PmiREN generado
+output/

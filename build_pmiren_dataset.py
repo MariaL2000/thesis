@@ -1,9 +1,22 @@
 #!/usr/bin/env python3
-"""Build an auditable candidate dataset from heterogeneous PmiREN files.
-Outputs include candidate interactions, miRNA sequences, precursor/locus annotations, and long-format expression data.
+"""Construye un dataset compacto de interacciones miRNA–blanco desde PmiREN3.1.
 
-Important: candidates are NOT automatically labeled as confirmed interactions.
-Missing pairs are never converted into negative examples.
+Diseño (espacio + utilidad para entrenamiento):
+  - Eje principal: Target_gene_info/*_targetGene.txt (pares + scores reales).
+  - Enriquecimiento: psRNAtarget headerless (sitio), maduros FASTA, expresión agregada.
+  - Degradome CleaveLand → tabla aparte (features densas, no columnas vacías en el master).
+  - NO se explotan matrices .count/.exp a formato largo (millones de ceros).
+  - NO se inventan negativos por ausencia de par.
+  - label=1 solo con evidencia degradome; predicciones quedan unlabeled.
+
+Salidas (gzip):
+  interactions.csv.gz
+  mirna_sequences.csv.gz
+  mirna_catalog.csv.gz
+  mirna_expression_summary.csv.gz
+  degradome_sites.csv.gz
+  audit_files.csv
+  build_report.json
 """
 from __future__ import annotations
 
@@ -12,703 +25,783 @@ import csv
 import gzip
 import json
 import re
-import shutil
-import subprocess
 from collections import Counter
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator, Optional
 
 import pandas as pd
-from Bio import SeqIO
 
-TEXT_EXTS = {".tsv", ".txt", ".csv", ".tab", ".log"}
-DATA_EXTS = TEXT_EXTS | {".count", ".exp"}
-FASTA_EXTS = {".fa", ".fasta", ".fna", ".fas", ".ffn"}
-CHUNK_SIZE = 50_000
+CHUNK_SIZE = 100_000
 
-MIRNA_ALIASES = {"mirna", "mirnaid", "mirnaname", "mirnaidoriginal", "mirna_gene_id", "smallrna", "srna", "querymirna", "mir"}
-TARGET_ALIASES = {"target", "targetid", "targetgene", "targetgeneid", "target_gene_id", "geneid", "mrna", "mrnaid", "transcript", "transcriptid", "targettranscript", "subject", "subjectid"}
-SPECIES_ALIASES = {"species", "specie", "organism", "organismname", "speciesname"}
-SCORE_ALIASES = {"score", "penalty", "expectation", "expectationscore", "alignment_score", "prediction_score", "energy", "dg", "deltag", "mirnascore"}
-POSITION_ALIASES = {"position", "start", "targetstart", "cleavagesite", "siteposition"}
-
-CANDIDATE_FIELDS = [
-    "species", "mirna_id_original", "target_id_original", "transcript_id_original",
-    "source_type", "source_file", "source_row", "evidence_type", "evidence_status",
-    "label", "label_source", "prediction_method", "prediction_score",
-    "psrnatarget_score", "psrobot_score", "site_position", "cleavage_position",
-    "mfe_perfect", "mfe_site", "mfe_ratio", "allen_score", "degradome_category",
-    "degradome_p_value", "experimental_library", "mirna_sequence", "target_sequence",
-    "raw_id", "notes"
-]
-SEQ_FIELDS = ["mirna_id_original", "sequence", "sequence_original", "species", "source_file", "sequence_length", "length_qc"]
-MIRNA_ANNOTATION_FIELDS = [
-    "species", "pmiren_id", "precursor_id_original", "mirna_family", "chromosome",
-    "strand", "precursor_start", "precursor_end", "precursor_sequence",
-    "precursor_structure", "precursor_length", "mfe_kcal_mol", "mfe_source",
-    "mature_region_start", "mature_region_end", "mature_region_sequence", "mature_region_structure",
-    "mature_id_original", "mature_start", "mature_end", "mature_sequence",
-    "mature_length", "star_id_original", "star_start", "star_end", "star_sequence",
-    "star_length", "source_file", "source_row", "raw_row"
-]
-EXPRESSION_FIELDS = [
-    "species", "mirna_id_original", "pmiren_id_original", "library_id_original",
-    "expression_type", "value_original", "value_numeric", "source_file", "source_row",
-    "source_column", "notes"
-]
-ANNOTATION_LOCUS_FIELDS = [
-    "species", "chromosome", "strand", "read_id_original", "prediction_id_original",
-    "mature_start_raw", "precursor_start_raw", "mature_sequence", "precursor_sequence",
-    "mature_length", "precursor_length", "mfe_kcal_mol", "mfe_source",
-    "source_file", "source_row", "raw_row", "notes"
+# --- Esquemas compactos (solo columnas que el FTP rellena de verdad) ---
+INTERACTION_FIELDS = [
+    "species",
+    "mirna_id",
+    "target_id",
+    "gene_id",
+    "mirna_sequence",
+    "psrnatarget_score",
+    "psrobot_score",
+    "degradome_category",
+    "alignment_length",
+    "site_start",
+    "site_end",
+    "label",
+    "label_source",
+    "evidence_type",
+    "source_file",
 ]
 
+SEQ_FIELDS = [
+    "species",
+    "mirna_id",
+    "sequence",
+    "sequence_length",
+    "source_file",
+]
 
-def norm(value: object) -> str:
-    return re.sub(r"[^a-z0-9]+", "", str(value).strip().lower())
+CATALOG_FIELDS = [
+    "species",
+    "pmiren_id",
+    "mirna_id",
+    "mirna_family",
+    "chromosome",
+    "strand",
+    "mature_sequence",
+    "mature_length",
+    "star_id",
+    "star_sequence",
+    "source_file",
+]
 
+EXPRESSION_SUMMARY_FIELDS = [
+    "species",
+    "mirna_id",
+    "n_libraries",
+    "n_nonzero",
+    "mean_rpm",
+    "max_rpm",
+    "source_file",
+]
 
-def pick_column(columns: Iterable[str], aliases: set[str]):
-    by_norm = {norm(c): c for c in columns}
-    for alias in aliases:
-        if norm(alias) in by_norm:
-            return by_norm[norm(alias)]
-    # Avoid broad fuzzy matching for short/ambiguous aliases.
-    for c in columns:
-        nc = norm(c)
-        for alias in aliases:
-            na = norm(alias)
-            if len(na) >= 7 and (nc.startswith(na) or nc.endswith(na)):
-                return c
-    return None
-
-
-def is_missing(value: object) -> bool:
-    return str(value).strip().lower() in {"", "na", "nan", "none", "null", "n/a", "-"}
+DEGRADOME_FIELDS = [
+    "species",
+    "mirna_id",
+    "target_id",
+    "cleavage_position",
+    "site_start",
+    "site_end",
+    "mfe_perfect",
+    "mfe_site",
+    "mfe_ratio",
+    "allen_score",
+    "degradome_category",
+    "degradome_p_value",
+    "experimental_library",
+    "site_id",
+    "source_file",
+]
 
 
 def clean(value: object) -> str:
-    return "" if is_missing(value) else str(value).strip()
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if text.lower() in {"", "na", "nan", "none", "null", "n/a", "-", "n.a."}:
+        return ""
+    return text
 
 
-def guess_source(path: Path) -> str:
-    lowparts = [part.lower() for part in path.parts]
-    name = path.name.lower()
-    if "cleaveland" in name or "degradome" in name or "degradome" in lowparts:
-        return "degradome_candidate"
-    if "psrnatarget" in name or "psrnatarget" in lowparts:
-        return "psrnatarget_prediction"
-    if "psrobot" in name or "psrobot" in lowparts:
-        return "psrobot_prediction"
-    if "targetgene" in name or "target_gene_info" in name or "target_gene_info" in lowparts:
-        return "target_gene_summary"
-    if "mature.count" in name or name.endswith(".count"):
-        return "mirna_expression_count"
-    if "mature.exp" in name or name.endswith(".exp"):
-        return "mirna_expression_normalized"
-    if "all-mod_fp_prediction" in name or "all_mod_fp_prediction" in name:
-        return "mirna_annotation_locus"
-    if "basicinfo" in name or "basic-info" in name or "basic_info" in name:
-        return "mirna_precursor_annotation"
-    if "target_annotation" in lowparts:
-        return "target_annotation"
-    if "target_predict" in lowparts:
-        return "target_prediction_unspecified"
-    if "core_grn" in lowparts:
-        return "regulatory_network_not_assumed_mirna_target"
-    if "methylation" in lowparts:
-        return "rna_modification_annotation"
-    if "iso_seq" in lowparts:
-        return "mirna_isoform_annotation"
-    return "unclassified"
-
-
-def species_from_path(path: Path, root: Path) -> str:
-    excluded = {"ftp_download", "gsm_info", "core_grn", "iso_seq", "methylation", "target_annotation", "target_predict", "degradome", "psrnatarget", "psrobot", "target_gene_info", "mirna_annotation", "mirna_info"}
+def to_float_str(value: object) -> str:
+    text = clean(value)
+    if not text:
+        return ""
     try:
-        parts = path.relative_to(root).parts[:-1]
-    except ValueError:
-        parts = path.parts[:-1]
-    for part in parts:
-        if part.lower() not in excluded and not part.lower().startswith("srr"):
-            return part.replace("_", " ")
-    # Fallback to species-like filename prefix, but mark it as path-derived in notes.
-    stem = path.name
-    lower = stem.lower()
-    for suffix in ("-mature.count", "-mature.exp", "_mature.count", "_mature.exp",
-                   "-all-mod_fp_prediction", "-basic-info", "_basicinfo.tsv",
-                   "_targetgene.txt", "_psrobot.tsv", ".cleaveland(1).log",
-                   ".cleaveland.log", "_cleaveland.log"):
+        return str(float(text))
+    except (TypeError, ValueError):
+        return ""
+
+
+def gene_from_transcript(target_id: str) -> str:
+    """Quita sufijo de isoforma tipo AT4G22030.1 → AT4G22030 cuando aplica."""
+    if re.match(r"^AT[1-5MC]G\d+\.\d+$", target_id, re.I):
+        return target_id.rsplit(".", 1)[0]
+    if re.search(r"\.\d+$", target_id) and target_id.count(".") == 1:
+        return target_id.rsplit(".", 1)[0]
+    return target_id
+
+
+def resolve_pmiren_root(path: Path) -> Path:
+    """Acepta FTP_download/ o FTP_download/FTP_download/."""
+    path = path.expanduser().resolve()
+    if (path / "GSM_info").is_dir() and (path / "miRNA_info").is_dir():
+        return path
+    nested = path / "FTP_download"
+    if (nested / "GSM_info").is_dir() and (nested / "miRNA_info").is_dir():
+        return nested
+    raise SystemExit(
+        f"No se encontró la raíz PmiREN (GSM_info + miRNA_info) bajo: {path}"
+    )
+
+
+def species_from_filename(name: str, suffixes: tuple[str, ...]) -> str:
+    stem = name
+    lower = name.lower()
+    for suffix in suffixes:
         if lower.endswith(suffix.lower()):
-            stem = stem[:-len(suffix)]
+            stem = name[: -len(suffix)]
             break
-    else:
-        stem = path.stem
-        for suffix in ("_psRobot", "_targetGene", ".cleaveland", "_cleaveland"):
-            stem = stem.replace(suffix, "")
     if "_SRR" in stem:
         stem = stem.split("_SRR", 1)[0]
     return stem.replace("_", " ").strip()
 
 
-def detect_delimiter(path: Path) -> str:
-    if path.suffix.lower() == ".csv":
-        return ","
-    if path.suffix.lower() in {".tsv", ".tab"}:
-        return "\t"
-    # Most PmiREN .txt files seen so far are tab-separated.
-    with path.open("r", encoding="utf-8-sig", errors="replace") as f:
-        sample = "".join(f.readline() for _ in range(5))
-    return "\t" if sample.count("\t") >= sample.count(",") else ","
+def evidence_and_label(
+    psrna: str, psrobot: str, degradome: str
+) -> tuple[str, str, str]:
+    """Devuelve (evidence_type, label, label_source)."""
+    has_p = bool(psrna)
+    has_r = bool(psrobot)
+    has_d = bool(degradome)
+    parts = []
+    if has_p:
+        parts.append("psrnatarget")
+    if has_r:
+        parts.append("psrobot")
+    if has_d:
+        parts.append("degradome")
+    evidence = "+".join(parts) if parts else "unspecified"
+
+    if has_d:
+        return evidence, "1", "degradome"
+    if has_p or has_r:
+        return evidence, "", "computational_prediction"
+    return evidence, "", "unlabeled"
 
 
-def append_dicts(writer: csv.DictWriter, rows: Iterable[dict], fields: list[str]) -> int:
+def open_csv_gz(path: Path, fields: list[str]):
+    fh = gzip.open(path, "wt", newline="", encoding="utf-8")
+    writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    return fh, writer
+
+
+def parse_fasta_simple(path: Path) -> Iterator[tuple[str, str]]:
+    """Parser FASTA mínimo (sin Biopython) para no exigir Bio en el builder."""
+    seq_id = None
+    chunks: list[str] = []
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if seq_id is not None:
+                    yield seq_id, "".join(chunks)
+                seq_id = line[1:].split()[0]
+                chunks = []
+            else:
+                chunks.append(line.upper().replace("T", "U"))
+        if seq_id is not None:
+            yield seq_id, "".join(chunks)
+
+
+def index_mature_sequences(
+    mirna_info: Path,
+    progress_every: int,
+    species_filter: Optional[set[str]] = None,
+) -> tuple[dict[str, str], list[dict], dict]:
+    """Índice mirna_id → secuencia + filas para mirna_sequences.csv.gz."""
+    index: dict[str, str] = {}
+    rows: list[dict] = []
+    report = {"fasta_files": 0, "records": 0, "duplicates_kept_first": 0}
+    files = sorted(mirna_info.rglob("*_mature.fa"))
+    if species_filter:
+        files = [
+            p
+            for p in files
+            if species_from_filename(p.name, ("_mature.fa",)).lower() in species_filter
+        ]
+    for i, path in enumerate(files, 1):
+        species = species_from_filename(path.name, ("_mature.fa",))
+        report["fasta_files"] += 1
+        rel = str(path)
+        try:
+            for mirna_id, seq in parse_fasta_simple(path):
+                seq = re.sub(r"[^ACGUN]", "", seq)
+                if not seq:
+                    continue
+                if mirna_id in index:
+                    report["duplicates_kept_first"] += 1
+                else:
+                    index[mirna_id] = seq
+                rows.append(
+                    {
+                        "species": species,
+                        "mirna_id": mirna_id,
+                        "sequence": seq,
+                        "sequence_length": len(seq),
+                        "source_file": rel,
+                    }
+                )
+                report["records"] += 1
+        except Exception as exc:  # noqa: BLE001
+            report.setdefault("errors", []).append(f"{path}: {exc}")
+        if i % progress_every == 0:
+            print(f"[FASTA] {i}/{len(files)} | secuencias={report['records']}", flush=True)
+    return index, rows, report
+
+
+def build_sequence_resolver(index: dict[str, str]) -> dict[str, str]:
+    """
+    PmiREN a veces usa Ath-miR12252a en targetGene y Ath-miR12252 en mature.fa.
+    Resolver exacto + variantes de sufijo de miembro (letra final).
+    """
+    resolver = dict(index)
+    # Agrupar por stem sin letra final de locus (…12252a → …12252)
+    by_stem: dict[str, list[str]] = {}
+    for mid, seq in index.items():
+        resolver.setdefault(mid.lower(), seq)
+        if re.search(r"[a-z]$", mid) and not mid[-2:-1].isdigit():
+            # solo si termina en letra tras dígito: miR156a, miR12252a
+            if len(mid) >= 2 and mid[-2].isdigit():
+                stem = mid[:-1]
+                by_stem.setdefault(stem, []).append(mid)
+                by_stem.setdefault(stem.lower(), []).append(mid)
+
+    for stem, members in by_stem.items():
+        # Si el stem no existe y todos los miembros comparten secuencia, mapear stem → seq
+        seqs = {index[m] for m in members if m in index}
+        if stem not in resolver and len(seqs) == 1:
+            resolver[stem] = next(iter(seqs))
+        # Si existe el stem y falta el miembro con letra, mapear miembro → stem seq
+        if stem in index:
+            for m in members:
+                resolver.setdefault(m, index[stem])
+                resolver.setdefault(m.lower(), index[stem])
+    return resolver
+
+
+def lookup_sequence(resolver: dict[str, str], mirna_id: str) -> str:
+    if not mirna_id:
+        return ""
+    if mirna_id in resolver:
+        return resolver[mirna_id]
+    low = mirna_id.lower()
+    if low in resolver:
+        return resolver[low]
+    # Ath-miR12252a → Ath-miR12252
+    if len(mirna_id) >= 2 and mirna_id[-1].isalpha() and mirna_id[-2].isdigit():
+        stem = mirna_id[:-1]
+        if stem in resolver:
+            return resolver[stem]
+        if stem.lower() in resolver:
+            return resolver[stem.lower()]
+    # Ath-miR12252 → Ath-miR12252a (si solo hay una variante indexada)
+    for suffix in "abcdefghijklmnopqrstuvwxyz":
+        cand = mirna_id + suffix
+        if cand in resolver:
+            return resolver[cand]
+    return ""
+
+
+def parse_basicinfo_tsv(path: Path) -> list[dict]:
+    df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    required = {"PmiREN_ID", "Species", "miRNA_Mature", "Mature_Seq"}
+    if not required.issubset(df.columns):
+        return []
+    out = []
+    rel = str(path)
+    for _, r in df.iterrows():
+        mature = clean(r.get("Mature_Seq", ""))
+        if not mature or mature == "-":
+            mature = ""
+        out.append(
+            {
+                "species": clean(r.get("Species", "")) or species_from_filename(path.name, ("_basicinfo.tsv",)),
+                "pmiren_id": clean(r.get("PmiREN_ID", "")),
+                "mirna_id": clean(r.get("miRNA_Mature", "")),
+                "mirna_family": clean(r.get("miRNA_Family", "")),
+                "chromosome": clean(r.get("Chromosome", "")),
+                "strand": clean(r.get("Strand", "")),
+                "mature_sequence": mature.replace("T", "U"),
+                "mature_length": len(mature) if mature else 0,
+                "star_id": clean(r.get("miRNA_Star", "")),
+                "star_sequence": clean(r.get("Star_Seq", "")).replace("T", "U"),
+                "source_file": rel,
+            }
+        )
+    return out
+
+
+def load_psrnatarget_sites(path: Path) -> dict[tuple[str, str], dict]:
+    """Formato real: 6 cols sin cabecera → miRNA, target, alen, start, end, score."""
+    sites: dict[tuple[str, str], dict] = {}
+    for chunk in pd.read_csv(
+        path,
+        sep="\t",
+        header=None,
+        names=["mirna", "target", "alen", "start", "end", "score"],
+        dtype=str,
+        chunksize=CHUNK_SIZE,
+        keep_default_na=False,
+        encoding="utf-8-sig",
+        on_bad_lines="skip",
+    ):
+        for _, row in chunk.iterrows():
+            mirna, target = clean(row["mirna"]), clean(row["target"])
+            if not mirna or not target:
+                continue
+            key = (mirna, target)
+            score = to_float_str(row["score"])
+            # Conservar el de menor expectation (mejor) si hay duplicados.
+            prev = sites.get(key)
+            if prev and prev.get("score") and score:
+                try:
+                    if float(score) >= float(prev["score"]):
+                        continue
+                except ValueError:
+                    pass
+            sites[key] = {
+                "alignment_length": clean(row["alen"]),
+                "site_start": clean(row["start"]),
+                "site_end": clean(row["end"]),
+                "score": score,
+            }
+    return sites
+
+
+def summarize_expression(path: Path, species: str) -> list[dict]:
+    """Agrega RPM por miRNA (mean/max) sin expandir a formato largo."""
+    df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    if df.empty or "MIR" not in df.columns:
+        # Algunas matrices usan MIR como primera columna con otro nombre
+        if len(df.columns) < 2:
+            return []
+        mir_col = df.columns[0]
+    else:
+        mir_col = "MIR"
+    id_cols = {mir_col}
+    if "MIR_ID" in df.columns:
+        id_cols.add("MIR_ID")
+    lib_cols = [c for c in df.columns if c not in id_cols]
+    if not lib_cols:
+        return []
+    numeric = df[lib_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    out = []
+    rel = str(path)
+    for idx, mirna in enumerate(df[mir_col].tolist()):
+        mirna = clean(mirna)
+        if not mirna:
+            continue
+        vals = numeric.iloc[idx]
+        n_nonzero = int((vals > 0).sum())
+        out.append(
+            {
+                "species": species,
+                "mirna_id": mirna,
+                "n_libraries": len(lib_cols),
+                "n_nonzero": n_nonzero,
+                "mean_rpm": f"{float(vals.mean()):.6g}",
+                "max_rpm": f"{float(vals.max()):.6g}",
+                "source_file": rel,
+            }
+        )
+    return out
+
+
+_CLEAVE_START = re.compile(
+    r"(?m)^\s*5'\s+([ACGUN]+)\s+3'\s+Transcript:\s+(\S+):(\d+)-(\d+)\s+Slice Site:(\d+)\s*$"
+)
+
+
+def parse_cleaveland(path: Path, species: str) -> list[dict]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    starts = list(_CLEAVE_START.finditer(text))
+    library = ""
+    m_lib = re.search(r"(SRR\d+|DRR\d+|ERR\d+)", path.name, re.I)
+    if m_lib:
+        library = m_lib.group(1)
+    rows = []
+    rel = str(path)
+
+    def field(block: str, pattern: str) -> str:
+        found = re.search(pattern, block, re.I)
+        return found.group(1).strip() if found else ""
+
+    for idx, match in enumerate(starts):
+        block_end = starts[idx + 1].start() if idx + 1 < len(starts) else len(text)
+        block = text[match.start() : block_end]
+        query = field(block, r"Query:\s*(\S+)")
+        if not query:
+            continue
+        rows.append(
+            {
+                "species": species,
+                "mirna_id": query,
+                "target_id": match.group(2),
+                "cleavage_position": match.group(5),
+                "site_start": match.group(3),
+                "site_end": match.group(4),
+                "mfe_perfect": field(block, r"MFE of perfect match:\s*([-+\d.eE]+)"),
+                "mfe_site": field(block, r"MFE of this site:\s*([-+\d.eE]+)"),
+                "mfe_ratio": field(block, r"MFEratio:\s*([-+\d.eE]+)"),
+                "allen_score": field(block, r"Allen et al\. score:\s*([-+\d.eE]+)"),
+                "degradome_category": field(block, r"Degardome Category:\s*(\S+)"),
+                "degradome_p_value": field(block, r"Degradome p-value:\s*([-+\d.eE]+)"),
+                "experimental_library": library,
+                "site_id": field(block, r"SiteID:\s*(\S+)"),
+                "source_file": rel,
+            }
+        )
+    return rows
+
+
+def iter_targetgene_files(root: Path) -> list[Path]:
+    folder = root / "GSM_info" / "Target_predict" / "Target_gene_info"
+    files = sorted(
+        p
+        for p in folder.glob("*_targetGene.txt")
+        if p.name.lower() != "all_species_targetgene.txt"
+    )
+    return files
+
+
+def process_targetgene(
+    path: Path,
+    root: Path,
+    seq_resolver: dict[str, str],
+    writer: csv.DictWriter,
+    audit: list[dict],
+) -> int:
+    species = species_from_filename(path.name, ("_targetGene.txt",))
+    try:
+        rel = str(path.relative_to(root))
+    except ValueError:
+        rel = path.name
+
+    # Target_gene_info/ y psRNAtarget/ son hermanas bajo Target_predict/
+    species_key = path.name.replace("_targetGene.txt", "")
+    psrna_path = path.parent.parent / "psRNAtarget" / f"{species_key}_psRNAtarget.tsv"
+
+    sites: dict[tuple[str, str], dict] = {}
+    site_note = "sin psRNAtarget"
+    if psrna_path.is_file():
+        try:
+            sites = load_psrnatarget_sites(psrna_path)
+            site_note = f"psRNAtarget sitios={len(sites)}"
+        except Exception as exc:  # noqa: BLE001
+            site_note = f"error psRNAtarget: {exc}"
+
+    written = 0
+    skipped = 0
+    try:
+        for chunk in pd.read_csv(
+            path,
+            sep="\t",
+            dtype=str,
+            chunksize=CHUNK_SIZE,
+            keep_default_na=False,
+            encoding="utf-8-sig",
+            on_bad_lines="warn",
+        ):
+            cols = set(chunk.columns)
+            if "miRNA_gene_ID" not in cols or "targetgeneID" not in cols:
+                audit.append(
+                    {
+                        "relative_path": rel,
+                        "status": "unrecognized_targetgene_header",
+                        "rows_emitted": 0,
+                        "note": f"columnas={list(chunk.columns)}",
+                    }
+                )
+                return 0
+            for _, row in chunk.iterrows():
+                mirna = clean(row.get("miRNA_gene_ID", ""))
+                target = clean(row.get("targetgeneID", ""))
+                if not mirna or not target:
+                    skipped += 1
+                    continue
+                psrna = clean(row.get("psRNAtarget", ""))
+                psrobot = clean(row.get("psRobot", ""))
+                degradome = clean(row.get("Degradome", ""))
+                evidence, label, label_source = evidence_and_label(psrna, psrobot, degradome)
+                site = sites.get((mirna, target), {})
+                # Si targetGene no trae score psRNA pero el TSV sí, rellenar.
+                if not psrna and site.get("score"):
+                    psrna = site["score"]
+                    evidence, label, label_source = evidence_and_label(psrna, psrobot, degradome)
+                writer.writerow(
+                    {
+                        "species": species,
+                        "mirna_id": mirna,
+                        "target_id": target,
+                        "gene_id": gene_from_transcript(target),
+                        "mirna_sequence": lookup_sequence(seq_resolver, mirna),
+                        "psrnatarget_score": to_float_str(psrna),
+                        "psrobot_score": to_float_str(psrobot),
+                        "degradome_category": degradome,
+                        "alignment_length": site.get("alignment_length", ""),
+                        "site_start": site.get("site_start", ""),
+                        "site_end": site.get("site_end", ""),
+                        "label": label,
+                        "label_source": label_source,
+                        "evidence_type": evidence,
+                        "source_file": rel,
+                    }
+                )
+                written += 1
+    except Exception as exc:  # noqa: BLE001
+        audit.append(
+            {
+                "relative_path": rel,
+                "status": "error",
+                "rows_emitted": written,
+                "note": str(exc),
+            }
+        )
+        return written
+
+    audit.append(
+        {
+            "relative_path": rel,
+            "status": "targetgene_parsed",
+            "rows_emitted": written,
+            "note": f"{site_note}; skipped_empty_ids={skipped}",
+        }
+    )
+    return written
+
+
+def write_dicts(path: Path, fields: list[str], rows: Iterable[dict]) -> int:
+    fh, writer = open_csv_gz(path, fields)
     n = 0
-    for row in rows:
-        writer.writerow({field: row.get(field, "") for field in fields})
-        n += 1
+    with fh:
+        for row in rows:
+            writer.writerow({f: row.get(f, "") for f in fields})
+            n += 1
     return n
 
 
-def base_candidate(species: str, mirna: str, target: str, source: str, rel: str, rownum: object) -> dict:
-    return {
-        "species": species, "mirna_id_original": mirna, "target_id_original": target,
-        "transcript_id_original": target if re.search(r"\.\d+$", target) else "",
-        "source_type": source, "source_file": rel, "source_row": rownum,
-        "evidence_type": "computational_prediction" if "prediction" in source else "unknown_source_pair",
-        "evidence_status": "candidate_unvalidated", "label": "", "label_source": "unlabeled",
-        "prediction_method": source.replace("_prediction", ""), "notes": "No asignar etiqueta positiva/negativa automáticamente."
-    }
-
-
-def parse_cleaveland(path: Path, root: Path, writer: csv.DictWriter) -> tuple[int, dict]:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    # The log is small compared with the sequence files; parse result blocks, not lines as a table.
-    starts = list(re.finditer(r"(?m)^\s*5'\s+([ACGUN]+)\s+3'\s+Transcript:\s+(\S+):(\d+)-(\d+)\s+Slice Site:(\d+)\s*$", text))
-    count = 0
-    species = species_from_path(path, root)
-    if not species and "arabidopsis_thaliana" in text.lower():
-        species = "Arabidopsis thaliana"
-    for idx, match in enumerate(starts):
-        block_start = match.start()
-        block_end = starts[idx + 1].start() if idx + 1 < len(starts) else len(text)
-        block = text[block_start:block_end]
-        query_match = re.search(r"Query:\s*(\S+)", block)
-        if not query_match:
-            continue
-        transcript = match.group(2)
-        target_pos = match.group(5)
-        def field(pattern: str) -> str:
-            found = re.search(pattern, block, re.I)
-            return found.group(1).strip() if found else ""
-        site_id = field(r"SiteID:\s*(\S+)")
-        row = base_candidate(species, query_match.group(1), transcript, "degradome_candidate", str(path.relative_to(root)), idx + 1)
-        row.update({
-            "transcript_id_original": transcript,
-            "evidence_type": "computational_alignment_plus_degradome_evidence",
-            "evidence_status": "candidate_with_degradome_support_not_independently_confirmed",
-            "prediction_method": "CleaveLand4/GSTAr",
-            "site_position": target_pos, "cleavage_position": target_pos,
-            "mfe_perfect": field(r"MFE of perfect match:\s*([-+\d.eE]+)"),
-            "mfe_site": field(r"MFE of this site:\s*([-+\d.eE]+)"),
-            "mfe_ratio": field(r"MFEratio:\s*([-+\d.eE]+)"),
-            "allen_score": field(r"Allen et al\. score:\s*([-+\d.eE]+)"),
-            "degradome_category": field(r"Degardome Category:\s*(\S+)"),
-            "degradome_p_value": field(r"Degradome p-value:\s*([-+\d.eE]+)"),
-            "raw_id": site_id,
-            "notes": "Parseado de bloque CleaveLand; revisar filtro/postprocesamiento y criterios antes de etiquetar."
-        })
-        writer.writerow({f: row.get(f, "") for f in CANDIDATE_FIELDS})
-        count += 1
-    report = {"result_blocks_detected": len(starts), "candidate_blocks_written": count}
-    post = re.search(r"Latest-version postprocessing:\s*(\{[^\n]+\})", text)
-    if post:
-        try:
-            report["latest_version_postprocessing"] = json.loads(post.group(1))
-        except json.JSONDecodeError:
-            report["latest_version_postprocessing"] = post.group(1)
-    return count, report
-
-
-
-def calculate_mfe(sequence: str) -> tuple[str, str]:
-    """Calculate precursor MFE only when ViennaRNA/RNAfold is available."""
-    seq = re.sub(r"[^ACGUTN]", "", (sequence or "").upper()).replace("T", "U")
-    if not seq or "N" in seq:
-        return "", "unavailable_invalid_sequence"
-    try:
-        import RNA  # type: ignore
-        _structure, energy = RNA.fold(seq)
-        return str(energy), "ViennaRNA_python"
-    except Exception:
-        pass
-    executable = shutil.which("RNAfold")
-    if executable:
-        try:
-            result = subprocess.run([executable, "--noPS"], input=f">precursor\n{seq}\n",
-                                    text=True, capture_output=True, check=True, timeout=30)
-            for line in result.stdout.splitlines():
-                found = re.search(r"\(\s*(-?\d+(?:\.\d+)?)\s*\)", line)
-                if found:
-                    return found.group(1), "RNAfold_cli"
-        except Exception:
-            return "", "RNAfold_error"
-    return "", "ViennaRNA_not_installed"
-
-
-def parse_mirna_basic_info(path: Path, root: Path) -> tuple[list[dict], str]:
-    """Parse the actual 22-column headerless miRNA-info example."""
-    rel = str(path.relative_to(root))
-    fallback_species = species_from_path(path, root)
-    df = pd.read_csv(path, sep="\t", header=None, dtype=str, keep_default_na=False,
-                     encoding="utf-8-sig", on_bad_lines="warn")
-    if df.shape[1] != 22:
-        return [], f"Formato basic-info no reconocido: se esperaban 22 columnas y llegaron {df.shape[1]}."
-    rows = []
-    for idx, values in df.iterrows():
-        v = [clean(x) for x in values.tolist()]
-        precursor = v[8]
-        mfe, mfe_source = calculate_mfe(precursor)
-        rows.append({
-            "species": v[3] or fallback_species, "pmiren_id": "", "precursor_id_original": v[0],
-            "mirna_family": v[2], "chromosome": v[4], "strand": v[5],
-            "precursor_start": v[6], "precursor_end": v[7], "precursor_sequence": precursor,
-            "precursor_structure": v[9], "precursor_length": len(precursor),
-            "mfe_kcal_mol": mfe, "mfe_source": mfe_source,
-            "mature_region_start": v[10], "mature_region_end": v[11],
-            "mature_region_sequence": v[12], "mature_region_structure": v[13],
-            "mature_id_original": v[14], "mature_start": v[15], "mature_end": v[16],
-            "mature_sequence": v[17], "mature_length": len(v[17]),
-            "star_id_original": v[18], "star_start": v[19], "star_end": v[20],
-            "star_sequence": v[21], "star_length": len(v[21]),
-            "source_file": rel, "source_row": idx + 1, "raw_row": "\t".join(v)
-        })
-    return rows, "Formato sin cabecera de 22 columnas; secuencia, estructura y coordenadas preservadas."
-
-
-def parse_mirna_basicinfo_tsv(path: Path, root: Path) -> tuple[list[dict], str]:
-    """Parse the actual 17-column PmiREN headered table."""
-    rel = str(path.relative_to(root))
-    fallback_species = species_from_path(path, root)
-    df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False,
-                     encoding="utf-8-sig", on_bad_lines="warn")
-    required = {"PmiREN_ID", "Species", "miRNA_Family", "Precursor_Seq",
-                "Precursor_Structure", "miRNA_Mature", "Mature_Seq"}
-    if not required.issubset(set(df.columns)):
-        return [], f"Cabecera basicinfo.tsv no reconocida: {list(df.columns)}"
-    rows = []
-    for idx, r in df.iterrows():
-        precursor = clean(r.get("Precursor_Seq", ""))
-        mature, star = clean(r.get("Mature_Seq", "")), clean(r.get("Star_Seq", ""))
-        mfe, mfe_source = calculate_mfe(precursor)
-        rows.append({
-            "species": clean(r.get("Species", "")) or fallback_species,
-            "pmiren_id": clean(r.get("PmiREN_ID", "")),
-            "precursor_id_original": clean(r.get("miRNA_Mature", "")),
-            "mirna_family": clean(r.get("miRNA_Family", "")),
-            "chromosome": clean(r.get("Chromosome", "")), "strand": clean(r.get("Strand", "")),
-            "precursor_start": clean(r.get("Precursor_Start", "")),
-            "precursor_end": clean(r.get("Precursor_End", "")),
-            "precursor_sequence": precursor, "precursor_structure": clean(r.get("Precursor_Structure", "")),
-            "precursor_length": len(precursor), "mfe_kcal_mol": mfe, "mfe_source": mfe_source,
-            "mature_region_start": "", "mature_region_end": "",
-            "mature_region_sequence": "", "mature_region_structure": "",
-            "mature_id_original": clean(r.get("miRNA_Mature", "")),
-            "mature_start": clean(r.get("Mature_Start", "")), "mature_end": clean(r.get("Mature_End", "")),
-            "mature_sequence": mature, "mature_length": len(mature),
-            "star_id_original": clean(r.get("miRNA_Star", "")),
-            "star_start": clean(r.get("Star_Start", "")), "star_end": clean(r.get("Star_End", "")),
-            "star_sequence": star, "star_length": len(star),
-            "source_file": rel, "source_row": idx + 1,
-            "raw_row": "\t".join(clean(x) for x in r.tolist())
-        })
-    return rows, "Tabla PmiREN con cabecera; columnas normalizadas sin descartar las originales."
-
-
-def parse_fp_prediction(path: Path, root: Path) -> tuple[list[dict], str]:
-    """Parse the actual 8-column headerless miRNA_annotation locus file."""
-    rel = str(path.relative_to(root))
-    species = species_from_path(path, root)
-    df = pd.read_csv(path, sep="\t", header=None, dtype=str, keep_default_na=False,
-                     encoding="utf-8-sig", on_bad_lines="warn")
-    if df.shape[1] != 8:
-        return [], f"Formato all-mod_fp_prediction no reconocido: se esperaban 8 columnas y llegaron {df.shape[1]}."
-    rows = []
-    for idx, r in df.iterrows():
-        v = [clean(x) for x in r.tolist()]
-        mature, precursor = v[6], v[7]
-        mfe, mfe_source = calculate_mfe(precursor)
-        rows.append({
-            "species": species, "chromosome": v[0], "strand": v[1],
-            "read_id_original": v[2], "prediction_id_original": v[3],
-            "mature_start_raw": v[4], "precursor_start_raw": v[5],
-            "mature_sequence": mature, "precursor_sequence": precursor,
-            "mature_length": len(mature), "precursor_length": len(precursor),
-            "mfe_kcal_mol": mfe, "mfe_source": mfe_source, "source_file": rel,
-            "source_row": idx + 1, "raw_row": "\t".join(v),
-            "notes": "Anotación de locus/precursor; no es un par miRNA-blanco."
-        })
-    return rows, "Formato sin cabecera de 8 columnas; secuencias y coordenadas preservadas."
-
-
-def parse_expression_table(path: Path, root: Path, writer: csv.DictWriter, chunksize: int) -> tuple[int, str, str]:
-    """Convert PmiREN wide mature.count/mature.exp tables to long format, streaming by chunks."""
-    rel = str(path.relative_to(root))
-    sep = "\t"
-    total = 0
-    columns_seen = ""
-    notes = ""
-    try:
-        source_row_base = 2  # header is row 1 in the source file
-        reader = pd.read_csv(path, sep=sep, dtype=str, chunksize=chunksize,
-                             keep_default_na=False, encoding="utf-8-sig", on_bad_lines="warn")
-        for chunk in reader:
-            cols = list(chunk.columns)
-            columns_seen = "|".join(map(str, cols))
-            # The observed PmiREN format starts with MIR and MIR_ID, followed by libraries.
-            mir_col = pick_column(cols, {"mir", "mirna", "mirnaname", "mirnaid", "name"})
-            id_col = pick_column(cols, {"mirid", "pmirenid", "mirnaidoriginal", "basicid"})
-            if mir_col is None and len(cols) >= 1:
-                mir_col = cols[0]
-            if id_col is None and len(cols) >= 2:
-                id_col = cols[1]
-            if len(cols) < 3 or mir_col is None:
-                return total, columns_seen, "Formato de expresión no reconocido: se esperaban identificador(es) y columnas de bibliotecas."
-            library_cols = [c for c in cols if c not in {mir_col, id_col}]
-            for offset, (_, row) in enumerate(chunk.iterrows()):
-                source_row = source_row_base + offset
-                mirna = clean(row.get(mir_col, ""))
-                pmiren_id = clean(row.get(id_col, "")) if id_col else ""
-                if not mirna and not pmiren_id:
-                    continue
-                for library in library_cols:
-                    raw = clean(row.get(library, ""))
-                    if raw == "":
-                        numeric = ""
-                    else:
-                        try:
-                            numeric = str(float(raw))
-                            if numeric.endswith(".0") and "." not in raw:
-                                numeric = raw
-                        except (ValueError, TypeError):
-                            numeric = ""
-                    writer.writerow({
-                        "species": species_from_path(path, root),
-                        "mirna_id_original": mirna,
-                        "pmiren_id_original": pmiren_id,
-                        "library_id_original": str(library),
-                        "expression_type": "raw_count" if path.name.lower().endswith(".count") else "normalized_expression",
-                        "value_original": raw,
-                        "value_numeric": numeric,
-                        "source_file": rel,
-                        "source_row": source_row,
-                        "source_column": str(library),
-                        "notes": "Valor importado literalmente; comprobar documentación para conocer unidades y normalización."
-                    })
-                    total += 1
-            source_row_base += len(chunk)
-        notes = "Tabla ancha convertida a formato largo; ceros son valores de expresión/conteo, no etiquetas de interacción."
-    except Exception as exc:
-        return total, columns_seen, f"Error leyendo tabla de expresión: {exc}"
-    return total, columns_seen, notes
-
-
-def write_rows_gzip(path: Path, fields: list[str], rows: Iterable[dict]) -> int:
-    with gzip.open(path, "wt", newline="", encoding="utf-8") as gz:
-        writer = csv.DictWriter(gz, fieldnames=fields)
-        writer.writeheader()
-        count = 0
-        for row in rows:
-            writer.writerow({f: row.get(f, "") for f in fields})
-            count += 1
-    return count
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, help="Directorio raíz de PmiREN descomprimido")
+    parser.add_argument(
+        "--input",
+        default="FTP_download",
+        help="Raíz FTP_download (o la carpeta interna con GSM_info/)",
+    )
     parser.add_argument("--output", default="output/pmiren_dataset", help="Directorio de salida")
-    parser.add_argument("--min-seq-length", type=int, default=15)
-    parser.add_argument("--max-seq-length", type=int, default=35)
-    parser.add_argument("--chunksize", type=int, default=CHUNK_SIZE)
-    parser.add_argument("--progress-every", type=int, default=25, help="Mostrar progreso cada N archivos (reduce la salida de consola).")
+    parser.add_argument(
+        "--species",
+        action="append",
+        default=None,
+        help="Filtrar por especie (nombre con espacios o guiones bajos). Repetible.",
+    )
+    parser.add_argument(
+        "--max-species",
+        type=int,
+        default=0,
+        help="Limitar N especies (0 = todas). Útil para pruebas.",
+    )
+    parser.add_argument("--progress-every", type=int, default=10)
+    parser.add_argument(
+        "--skip-expression",
+        action="store_true",
+        help="No agregar resúmenes de expresión (más rápido).",
+    )
+    parser.add_argument(
+        "--skip-degradome-logs",
+        action="store_true",
+        help="No parsear logs CleaveLand (solo usa la columna Degradome de targetGene).",
+    )
     args = parser.parse_args()
 
-    root = Path(args.input).expanduser().resolve()
+    root = resolve_pmiren_root(Path(args.input))
     out = Path(args.output).expanduser().resolve()
-    if not root.is_dir():
-        raise SystemExit(f"El directorio de entrada no existe o no es directorio: {root}")
     out.mkdir(parents=True, exist_ok=True)
 
-    if args.chunksize < 1:
-        raise SystemExit("--chunksize debe ser mayor que cero")
-    if args.progress_every < 1:
-        raise SystemExit("--progress-every debe ser mayor que cero")
+    species_filter: Optional[set[str]] = None
+    if args.species:
+        species_filter = {s.replace("_", " ").strip().lower() for s in args.species}
 
-    audit_rows: list[dict] = []
-    report = {
-        "input_root": str(root), "output_dir": str(out), "chunk_size": args.chunksize,
-        "text_files_seen": 0, "fasta_files_seen": 0, "fasta_records_retained": 0,
-        "candidate_rows_written": 0, "candidate_rows_by_source": {}, "duplicate_rows_skipped": 0,
-        "cleaveland_logs": {}, "mirna_annotation_rows": 0, "mirna_locus_rows": 0,
-        "mfe_rows_computed": 0, "mfe_rows_unavailable": 0, "warnings": [
-            "label queda vacío: no se generan negativos por ausencia.",
-            "psRNAtarget/psRobot son predicciones computacionales, no confirmación experimental automática.",
-            "Los valores numéricos de score se conservan; no se asume su significado biológico sin documentación.",
-            "Las secuencias de isoformas no se etiquetan automáticamente como miRNA maduro.",
-            "No entrenar un clasificador supervisado hasta definir y validar criterios de etiquetas.",
-            "Las energías MFE de precursor solo se calculan si ViennaRNA está instalado; no equivalen a energía de interacción miRNA-target."
-        ]
+    report: dict = {
+        "input_root": str(root),
+        "output_dir": str(out),
+        "interaction_rows": 0,
+        "interaction_by_label_source": {},
+        "mirna_sequences": 0,
+        "mirna_catalog_rows": 0,
+        "expression_summary_rows": 0,
+        "degradome_site_rows": 0,
+        "warnings": [
+            "label=1 solo con Degradome no vacío; predicciones computacionales quedan unlabeled.",
+            "No se generan negativos sintéticos aquí (ausencia ≠ interacción negativa).",
+            "Matrices de expresión se resumen (mean/max RPM); no se expanden a formato largo.",
+            "Las secuencias de blanco/mRNA no vienen en este FTP; solo IDs de target.",
+        ],
     }
-    candidate_path = out / "interaction_candidates.csv.gz"
-    seq_path = out / "mirna_sequences.csv.gz"
-    expression_path = out / "mirna_expression.csv.gz"
-    seen_by_source: Counter = Counter()
-    seen_mirna_sequences: set[tuple[str, str, str]] = set()
-    mirna_annotations: list[dict] = []
-    annotation_loci: list[dict] = []
-    annotation_path = out / "mirna_precursor_annotations.csv.gz"
-    locus_path = out / "mirna_annotation_loci.csv.gz"
 
-    # Open compressed outputs once. Annotation records are flushed per file to limit memory.
-    expression_gz = gzip.open(expression_path, "wt", newline="", encoding="utf-8")
-    expression_writer = csv.DictWriter(expression_gz, fieldnames=EXPRESSION_FIELDS)
-    expression_writer.writeheader()
-    annotation_gz = gzip.open(annotation_path, "wt", newline="", encoding="utf-8")
-    annotation_writer = csv.DictWriter(annotation_gz, fieldnames=MIRNA_ANNOTATION_FIELDS)
-    annotation_writer.writeheader()
-    locus_gz = gzip.open(locus_path, "wt", newline="", encoding="utf-8")
-    locus_writer = csv.DictWriter(locus_gz, fieldnames=ANNOTATION_LOCUS_FIELDS)
-    locus_writer.writeheader()
-    with gzip.open(candidate_path, "wt", newline="", encoding="utf-8") as gz:
-        writer = csv.DictWriter(gz, fieldnames=CANDIDATE_FIELDS)
-        writer.writeheader()
-        for path in sorted(root.rglob("*")):
-            if not path.is_file():
-                continue
-            lowname_scan = path.name.lower()
-            known_no_ext = path.suffix == "" and any(token in lowname_scan for token in
-                ("basic-info", "basic_info", "all-mod_fp_prediction", "all_mod_fp_prediction"))
-            if path.suffix.lower() not in DATA_EXTS and not known_no_ext:
-                continue
-            report["text_files_seen"] += 1
-            rel = str(path.relative_to(root))
-            source = guess_source(path)
-            species = species_from_path(path, root)
-            rows_written = 0
-            status, columns, note = "inspected_no_pairs", "", ""
+    print(f"Raíz PmiREN: {root}", flush=True)
+    print("Indexando secuencias maduras (*_mature.fa)...", flush=True)
+    seq_index, seq_rows, fasta_report = index_mature_sequences(
+        root / "miRNA_info", args.progress_every, species_filter
+    )
+    report["fasta"] = fasta_report
+    report["mirna_sequences"] = write_dicts(out / "mirna_sequences.csv.gz", SEQ_FIELDS, seq_rows)
+    print(f"Secuencias únicas indexadas: {len(seq_index)}", flush=True)
 
-            lowname = path.name.lower()
-            if "all-mod_fp_prediction" in lowname or "all_mod_fp_prediction" in lowname:
-                try:
-                    parsed, note = parse_fp_prediction(path, root)
-                    rows_written = append_dicts(locus_writer, parsed, ANNOTATION_LOCUS_FIELDS)
-                    report["mirna_locus_rows"] += rows_written
-                    report["mfe_rows_computed"] += sum(bool(r.get("mfe_kcal_mol")) for r in parsed)
-                    report["mfe_rows_unavailable"] += sum(not bool(r.get("mfe_kcal_mol")) for r in parsed)
-                    status = "mirna_annotation_loci_parsed"
-                    columns = "chromosome|strand|read_id|prediction_id|mature_coords|precursor_coords|mature_seq|precursor_seq"
-                except Exception as exc:
-                    status, note = "error", str(exc)
-            elif "basic-info" in lowname or "basic_info" in lowname:
-                try:
-                    parsed, note = parse_mirna_basic_info(path, root)
-                    rows_written = append_dicts(annotation_writer, parsed, MIRNA_ANNOTATION_FIELDS)
-                    report["mirna_annotation_rows"] += rows_written
-                    report["mfe_rows_computed"] += sum(bool(r.get("mfe_kcal_mol")) for r in parsed)
-                    report["mfe_rows_unavailable"] += sum(not bool(r.get("mfe_kcal_mol")) for r in parsed)
-                    status = "mirna_precursor_info_headerless_parsed"
-                    columns = "22-column headerless precursor/mature/star metadata"
-                except Exception as exc:
-                    status, note = "error", str(exc)
-            elif "basicinfo" in lowname:
-                try:
-                    parsed, note = parse_mirna_basicinfo_tsv(path, root)
-                    rows_written = append_dicts(annotation_writer, parsed, MIRNA_ANNOTATION_FIELDS)
-                    report["mirna_annotation_rows"] += rows_written
-                    report["mfe_rows_computed"] += sum(bool(r.get("mfe_kcal_mol")) for r in parsed)
-                    report["mfe_rows_unavailable"] += sum(not bool(r.get("mfe_kcal_mol")) for r in parsed)
-                    status = "mirna_precursor_info_tsv_parsed"
-                    columns = "|".join(pd.read_csv(path, sep="\t", dtype=str, nrows=0).columns.astype(str))
-                except Exception as exc:
-                    status, note = "error", str(exc)
-            elif source in {"mirna_expression_count", "mirna_expression_normalized"}:
-                n, columns, note = parse_expression_table(path, root, expression_writer, args.chunksize)
-                rows_written = n
-                status = "mirna_expression_long_format" if not note.startswith(("Formato", "Error")) else "unrecognized_expression_format"
-                report.setdefault("expression_rows_written", 0)
-                report["expression_rows_written"] += n
-            elif "cleaveland" in path.name.lower() or ("degradome" in path.name.lower() and path.suffix.lower() == ".log"):
-                n, log_info = parse_cleaveland(path, root, writer)
-                rows_written += n
-                report["cleaveland_logs"][rel] = log_info
-                status = "cleaveland_log_parsed"
-                note = "Bloques de candidatos extraídos; evidencia no equivale por sí sola a validación experimental independiente."
-            elif source == "psrobot_prediction" and path.suffix.lower() in {".tsv", ".tab", ".txt"}:
-                # Real supplied format: 3 columns, no header: miRNA, target transcript, psRobot score.
-                try:
-                    seen_source_rows = set()  # psRobot sample files are small; exact duplicates are skipped and counted.
-                    for chunk in pd.read_csv(path, sep="\t", header=None, names=["mirna", "target", "score"], dtype=str, chunksize=args.chunksize, keep_default_na=False, on_bad_lines="warn", encoding="utf-8-sig"):
-                        for offset, row in chunk.iterrows():
-                            mirna, target = clean(row["mirna"]), clean(row["target"])
-                            if not mirna or not target:
-                                continue
-                            signature = (mirna, target, clean(row["score"]))
-                            if signature in seen_source_rows:
-                                report["duplicate_rows_skipped"] += 1
-                                continue
-                            seen_source_rows.add(signature)
-                            item = base_candidate(species, mirna, target, source, rel, int(offset) + 1)
-                            item.update({"prediction_score": clean(row["score"]), "psrobot_score": clean(row["score"]), "evidence_type": "computational_prediction", "prediction_method": "psRobot", "notes": "Formato sin encabezado: columnas asignadas según archivo real de ejemplo."})
-                            writer.writerow({f: item.get(f, "") for f in CANDIDATE_FIELDS})
-                            rows_written += 1
-                    status = "psrobot_headerless_3_columns"
-                    columns = "miRNA_id|target_id|psRobot_score"
-                except Exception as exc:
-                    status, note = "error", str(exc)
-            elif source == "target_gene_summary" or "targetgene" in path.name.lower() or "target_gene_info" in path.name.lower():
-                # Summary table has separate score columns; never interpret NA as negative evidence.
-                try:
-                    sep = detect_delimiter(path)
-                    seen_source_rows = set()  # The targetGene summary is a manageable table; detect exact row duplicates.
-                    for chunk in pd.read_csv(path, sep=sep, dtype=str, chunksize=args.chunksize, keep_default_na=False, on_bad_lines="warn", encoding="utf-8-sig"):
-                        columns = "|".join(chunk.columns.astype(str))
-                        for offset, row in chunk.iterrows():
-                            mirna, target = clean(row.get("miRNA_gene_ID", "")), clean(row.get("targetgeneID", ""))
-                            if not mirna or not target:
-                                continue
-                            signature = tuple(clean(row.get(c, "")) for c in chunk.columns)
-                            if signature in seen_source_rows:
-                                report["duplicate_rows_skipped"] += 1
-                                continue
-                            seen_source_rows.add(signature)
-                            item = base_candidate(species, mirna, target, "target_gene_summary", rel, int(offset) + 1)
-                            item.update({
-                                "evidence_type": "aggregated_prediction_summary",
-                                "evidence_status": "candidate_unvalidated",
-                                "prediction_method": "PmiREN_targetGene_summary",
-                                "psrnatarget_score": clean(row.get("psRNAtarget", "")),
-                                "psrobot_score": clean(row.get("psRobot", "")),
-                                "prediction_score": "",
-                                "raw_id": clean(row.get("ID", "")),
-                                "notes": "Tabla resumen; NA significa campo sin dato en esta tabla, no interacción negativa."
-                            })
-                            writer.writerow({f: item.get(f, "") for f in CANDIDATE_FIELDS})
-                            rows_written += 1
-                    status = "target_gene_summary_parsed"
-                except Exception as exc:
-                    status, note = "error", str(exc)
-            else:
-                try:
-                    sep = detect_delimiter(path)
-                    header_df = pd.read_csv(path, sep=sep, dtype=str, nrows=0, encoding="utf-8-sig", on_bad_lines="skip")
-                    columns_list = list(header_df.columns)
-                    columns = "|".join(map(str, columns_list))
-                    mirna_col = pick_column(columns_list, MIRNA_ALIASES)
-                    target_col = pick_column(columns_list, TARGET_ALIASES)
-                    species_col = pick_column(columns_list, SPECIES_ALIASES)
-                    score_col = pick_column(columns_list, SCORE_ALIASES)
-                    pos_col = pick_column(columns_list, POSITION_ALIASES)
-                    if mirna_col and target_col and source not in {"target_annotation", "regulatory_network_not_assumed_mirna_target", "rna_modification_annotation", "mirna_isoform_annotation"}:
-                        for chunk in pd.read_csv(path, sep=sep, dtype=str, chunksize=args.chunksize, keep_default_na=False, encoding="utf-8-sig", on_bad_lines="warn"):
-                            for offset, row in chunk.iterrows():
-                                mirna, target = clean(row.get(mirna_col, "")), clean(row.get(target_col, ""))
-                                if not mirna or not target:
-                                    continue
-                                row_species = clean(row.get(species_col, "")) if species_col else ""
-                                item = base_candidate(row_species or species, mirna, target, source, rel, int(offset) + 1)
-                                if score_col:
-                                    item["prediction_score"] = clean(row.get(score_col, ""))
-                                if pos_col:
-                                    item["site_position"] = clean(row.get(pos_col, ""))
-                                item["notes"] = "Columnas de par detectadas automáticamente; validar semántica en auditoría."
-                                writer.writerow({f: item.get(f, "") for f in CANDIDATE_FIELDS})
-                                rows_written += 1
-                        status = "pair_columns_parsed_chunked"
-                    else:
-                        status = "read_no_pair_columns"
-                        note = "No se emitieron pares: columnas de miRNA/target no reconocidas o tipo de archivo no apto para pares."
-                except Exception as exc:
-                    status, note = "error", str(exc)
+    # Catálogo compacto desde basicinfo.tsv (sin estructuras largas)
+    catalog_rows: list[dict] = []
+    basic_files = sorted((root / "miRNA_info").rglob("*_basicinfo.tsv"))
+    for i, path in enumerate(basic_files, 1):
+        species = species_from_filename(path.name, ("_basicinfo.tsv",))
+        if species_filter and species.lower() not in species_filter:
+            continue
+        catalog_rows.extend(parse_basicinfo_tsv(path))
+        if i % max(args.progress_every * 20, 1) == 0:
+            print(f"[catalog] revisados={i}/{len(basic_files)} | filas={len(catalog_rows)}", flush=True)
+    report["mirna_catalog_rows"] = write_dicts(
+        out / "mirna_catalog.csv.gz", CATALOG_FIELDS, catalog_rows
+    )
+    # Completar índice de secuencias con Mature_Seq del catálogo si faltaba en FASTA
+    for row in catalog_rows:
+        mid, seq = row["mirna_id"], row["mature_sequence"]
+        if mid and seq and mid not in seq_index:
+            seq_index[mid] = seq
 
-            if source not in {"mirna_annotation_locus", "mirna_precursor_annotation", "mirna_expression_count", "mirna_expression_normalized"}:
-                seen_by_source[source] += rows_written
-                report["candidate_rows_written"] += rows_written
-            audit_rows.append({"relative_path": rel, "file_type": path.suffix.lower(), "status": status, "source_type": source, "rows_emitted": rows_written, "columns": columns, "note": note})
-            # No inundar la consola con miles de líneas: mostrar progreso periódico,
-            # además de archivos con errores o formatos sin filas reconocidas.
-            processed = report["text_files_seen"]
-            if processed % args.progress_every == 0 or status == "error" or rows_written == 0:
+    seq_resolver = build_sequence_resolver(seq_index)
+    report["sequence_resolver_keys"] = len(seq_resolver)
+
+    audit: list[dict] = []
+    interactions_path = out / "interactions.csv.gz"
+    label_counter: Counter = Counter()
+    fh, writer = open_csv_gz(interactions_path, INTERACTION_FIELDS)
+    try:
+        tg_files = iter_targetgene_files(root)
+        if species_filter:
+            tg_files = [
+                p
+                for p in tg_files
+                if species_from_filename(p.name, ("_targetGene.txt",)).lower() in species_filter
+            ]
+        if args.max_species and args.max_species > 0:
+            tg_files = tg_files[: args.max_species]
+
+        print(f"Procesando {len(tg_files)} archivos targetGene...", flush=True)
+        for i, path in enumerate(tg_files, 1):
+            n = process_targetgene(path, root, seq_resolver, writer, audit)
+            report["interaction_rows"] += n
+            if i % args.progress_every == 0 or n == 0:
                 print(
-                    f"[{processed}] archivos de texto revisados | último: {rel} | "
-                    f"estado={status} | filas={rows_written}",
+                    f"[targetGene] {i}/{len(tg_files)} | +{n} | total={report['interaction_rows']}",
                     flush=True,
                 )
+    finally:
+        fh.close()
 
-    expression_gz.close()
-    annotation_gz.close()
-    locus_gz.close()
+    # Contar label_source sin recargar todo en RAM: segunda pasada liviana
+    with gzip.open(interactions_path, "rt", encoding="utf-8") as gz:
+        reader = csv.DictReader(gz)
+        for row in reader:
+            label_counter[row.get("label_source") or ""] += 1
+    report["interaction_by_label_source"] = dict(label_counter)
 
-    # FASTA parsing is restricted to explicit miRNA information/annotation folders.
-    fasta_files_processed = 0
-    with gzip.open(seq_path, "wt", newline="", encoding="utf-8") as gz:
-        writer = csv.DictWriter(gz, fieldnames=SEQ_FIELDS)
-        writer.writeheader()
-        for path in sorted(root.rglob("*")):
-            if not path.is_file() or path.suffix.lower() not in FASTA_EXTS:
-                continue
-            rel_low = str(path.relative_to(root)).lower()
-            if path.name.lower() != "mature.fa" and "mirna_info" not in rel_low and "mirna_annotation" not in rel_low:
-                continue
-            report["fasta_files_seen"] += 1
-            fasta_files_processed += 1
-            species = species_from_path(path, root)
+    # Expresión agregada (miRNA_info lib.exp preferido; compacto)
+    expr_rows: list[dict] = []
+    if not args.skip_expression:
+        lib_files = sorted((root / "miRNA_info").rglob("*_mature.lib.exp.tsv"))
+        if species_filter:
+            lib_files = [
+                p
+                for p in lib_files
+                if species_from_filename(p.name, ("_mature.lib.exp.tsv",)).lower()
+                in species_filter
+            ]
+        if args.max_species and args.max_species > 0:
+            # alinear aproximadamente con especies ya procesadas
+            pass
+        print(f"Resumiendo expresión ({len(lib_files)} matrices lib.exp)...", flush=True)
+        for i, path in enumerate(lib_files, 1):
+            species = species_from_filename(path.name, ("_mature.lib.exp.tsv",))
             try:
-                for rec in SeqIO.parse(str(path), "fasta"):
-                    sequence_original = str(rec.seq).upper()
-                    seq = re.sub(r"[^ACGUN]", "", sequence_original.replace("T", "U"))
-                    if not seq:
-                        continue
-                    key = (species, str(rec.id), seq)
-                    if key in seen_mirna_sequences:
-                        report["duplicate_rows_skipped"] += 1
-                        continue
-                    seen_mirna_sequences.add(key)
-                    length_ok = args.min_seq_length <= len(seq) <= args.max_seq_length
-                    writer.writerow({"mirna_id_original": str(rec.id), "sequence": seq, "sequence_original": sequence_original, "species": species, "source_file": str(path.relative_to(root)), "sequence_length": len(seq), "length_qc": "within_configured_range" if length_ok else "outside_configured_range_preserved"})
-                    report["fasta_records_retained"] += 1
-            except Exception as exc:
-                audit_rows.append({"relative_path": str(path.relative_to(root)), "file_type": "fasta", "status": "error", "source_type": "mirna_sequence", "rows_emitted": 0, "columns": "", "note": str(exc)})
-            if fasta_files_processed % args.progress_every == 0:
-                print(
-                    f"FASTA: {fasta_files_processed} archivos revisados; "
-                    f"registros retenidos={report['fasta_records_retained']}",
-                    flush=True,
+                expr_rows.extend(summarize_expression(path, species))
+            except Exception as exc:  # noqa: BLE001
+                audit.append(
+                    {
+                        "relative_path": str(path),
+                        "status": "expression_error",
+                        "rows_emitted": 0,
+                        "note": str(exc),
+                    }
                 )
+            if i % args.progress_every == 0:
+                print(f"[expr] {i}/{len(lib_files)} | filas={len(expr_rows)}", flush=True)
+    report["expression_summary_rows"] = write_dicts(
+        out / "mirna_expression_summary.csv.gz", EXPRESSION_SUMMARY_FIELDS, expr_rows
+    )
 
-    report["mfe_rows_computed"] = int(report.get("mfe_rows_computed", 0))
-    report["mfe_rows_unavailable"] = int(report.get("mfe_rows_unavailable", 0))
-    report["expression_output"] = str(expression_path)
-    report["annotation_output_rows"] = int(report.get("mirna_annotation_rows", 0))
-    report["locus_output_rows"] = int(report.get("mirna_locus_rows", 0))
-    if report["mfe_rows_unavailable"]:
-        report["warnings"].append("MFE no disponible en algunas/todas las secuencias; instala ViennaRNA/RNAfold. No se inventan energías.")
-    report["warnings"].append("Se conservan secuencias fuera del rango configurado y se marcan en length_qc.")
-    report["warnings"].append("all-mod_fp_prediction se trata como anotación de locus/precursor, no como interacción miRNA-blanco.")
-    report["candidate_rows_by_source"] = dict(seen_by_source)
-    report["files_audited"] = len(audit_rows)
+    # Degradome sites (features densas en tabla propia)
+    deg_rows: list[dict] = []
+    if not args.skip_degradome_logs:
+        deg_dir = root / "GSM_info" / "Target_predict" / "Degradome"
+        logs = sorted(deg_dir.glob("*.cleaveland.log")) + sorted(
+            deg_dir.glob("*.cleaveland(1).log")
+        )
+        if species_filter:
+            logs = [
+                p
+                for p in logs
+                if species_from_filename(
+                    p.name, (".cleaveland.log", ".cleaveland(1).log", "_cleaveland.log")
+                ).lower()
+                in species_filter
+                or any(
+                    species_from_filename(p.name, (".cleaveland.log",)).lower().startswith(s)
+                    for s in species_filter
+                )
+            ]
+        print(f"Parseando {len(logs)} logs CleaveLand...", flush=True)
+        for i, path in enumerate(logs, 1):
+            species = species_from_filename(
+                path.name, (".cleaveland(1).log", ".cleaveland.log", "_cleaveland.log")
+            )
+            # Quitar sufijo _SRRxxxx si quedó pegado al nombre de especie
+            species = re.sub(r"\s+SRR\d+$", "", species, flags=re.I).strip()
+            try:
+                parsed = parse_cleaveland(path, species)
+                deg_rows.extend(parsed)
+                audit.append(
+                    {
+                        "relative_path": str(path.relative_to(root)),
+                        "status": "cleaveland_parsed",
+                        "rows_emitted": len(parsed),
+                        "note": "",
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                audit.append(
+                    {
+                        "relative_path": str(path.relative_to(root)),
+                        "status": "cleaveland_error",
+                        "rows_emitted": 0,
+                        "note": str(exc),
+                    }
+                )
+            if i % args.progress_every == 0:
+                print(f"[cleaveland] {i}/{len(logs)} | sitios={len(deg_rows)}", flush=True)
+    report["degradome_site_rows"] = write_dicts(
+        out / "degradome_sites.csv.gz", DEGRADOME_FIELDS, deg_rows
+    )
+
     audit_path = out / "audit_files.csv"
-    pd.DataFrame(audit_rows).to_csv(audit_path, index=False, encoding="utf-8-sig")
+    pd.DataFrame(audit).to_csv(audit_path, index=False, encoding="utf-8-sig")
     with (out / "build_report.json").open("w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
 
-    print("\nProceso terminado. Aún no es un dataset supervisado listo para entrenar.", flush=True)
+    print("\nListo. Dataset compacto para pares miRNA–blanco (aún sin negativos sintéticos).", flush=True)
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(f"Interacciones: {interactions_path}")
     print(f"Auditoría: {audit_path}")
-    print(f"Candidatos: {candidate_path}")
-    print(f"Secuencias: {seq_path}")
-    print(f"Expresión por biblioteca: {expression_path}")
-    print(f"Anotaciones precursor/maduro/star: {annotation_path}")
-    print(f"Loci de miRNA_annotation: {locus_path}")
 
 
 if __name__ == "__main__":

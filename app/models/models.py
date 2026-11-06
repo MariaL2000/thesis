@@ -197,7 +197,7 @@ class TranscriptRecord(Base):
 class InteractionCandidate(Base):
     """
     Par miRNA–mRNA + features (X) + etiqueta (Y) + predicción.
-    Dataset de entrenamiento / inferencia. No guarda secuencias largas.
+    Dataset de entrenamiento / inferencia por usuario. No guarda secuencias largas.
     """
 
     __tablename__ = "interaction_candidates"
@@ -211,6 +211,7 @@ class InteractionCandidate(Base):
     mirna_id = Column(String(100), index=True, nullable=False)
     mrna_id = Column(String(120), index=True, nullable=False)
     gene_id = Column(String(120), index=True, nullable=True)
+    species = Column(String(64), nullable=True)
 
     # Features
     seed_match = Column(Integer, nullable=False, default=0)
@@ -230,6 +231,11 @@ class InteractionCandidate(Base):
     mirna_expression = Column(Float, nullable=True)  # p.ej. read_count normalizado
     mrna_expression = Column(Float, nullable=True)
 
+    # Scores de evidencia externa (p.ej. PmiREN) cuando se importan
+    psrnatarget_score = Column(Float, nullable=True)
+    psrobot_score = Column(Float, nullable=True)
+    degradome_category = Column(String(16), nullable=True)
+
     # Etiqueta y predicción
     label = Column(Integer, nullable=True)  # 1 | 0 | null (unlabeled)
     label_source = Column(String(32), nullable=False, default="unlabeled")
@@ -245,6 +251,63 @@ class InteractionCandidate(Base):
     __table_args__ = (
         Index("idx_ix_user_tr_pair", "user_id", "transcriptome_id", "mirna_id", "mrna_id"),
         Index("idx_ix_label_source", "user_id", "label_source"),
+    )
+
+
+class PmirenTrainingInteraction(Base):
+    """
+    Par miRNA–target curado desde PmiREN (dataset offline compacto).
+    Independiente del pipeline por usuario; pensado para preentrenar / etiquetar.
+    Las secuencias de mRNA no están en el FTP: solo IDs + scores + miRNA maduro.
+    """
+
+    __tablename__ = "pmiren_training_interactions"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    species = Column(String(64), index=True, nullable=False)
+    mirna_id = Column(String(100), index=True, nullable=False)
+    target_id = Column(String(200), index=True, nullable=False)
+    gene_id = Column(String(200), index=True, nullable=True)
+    mirna_sequence = Column(String(80), nullable=True)
+
+    psrnatarget_score = Column(Float, nullable=True)
+    psrobot_score = Column(Float, nullable=True)
+    degradome_category = Column(String(16), nullable=True)
+    alignment_length = Column(Integer, nullable=True)
+    site_start = Column(Integer, nullable=True)
+    site_end = Column(Integer, nullable=True)
+
+    label = Column(Integer, nullable=True)  # 1 degradome | null unlabeled
+    label_source = Column(String(32), nullable=False, default="unlabeled", index=True)
+    evidence_type = Column(String(64), nullable=True)
+    source_file = Column(String(512), nullable=True)
+    created_at = Column(DateTime, default=_utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("species", "mirna_id", "target_id", name="uq_pmiren_pair"),
+        Index("idx_pmiren_label", "label", "label_source"),
+    )
+
+
+class PmirenMirna(Base):
+    """Catálogo compacto de miRNAs maduros PmiREN (secuencia + familia + RPM agregada)."""
+
+    __tablename__ = "pmiren_mirnas"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    species = Column(String(64), index=True, nullable=False)
+    pmiren_id = Column(String(32), index=True, nullable=True)
+    mirna_id = Column(String(100), index=True, nullable=False)
+    mirna_family = Column(String(64), nullable=True)
+    mature_sequence = Column(String(80), nullable=True)
+    mean_rpm = Column(Float, nullable=True)
+    max_rpm = Column(Float, nullable=True)
+    n_libraries = Column(Integer, nullable=True)
+    source_file = Column(String(512), nullable=True)
+    created_at = Column(DateTime, default=_utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("species", "mirna_id", name="uq_pmiren_mirna"),
     )
 
 
