@@ -1,0 +1,25 @@
+{
+  "input_root": "C:\\Users\\Lesyanis\\Desktop\\Thesis\\Thesis1\\PmiREN\\FTP_download",
+  "output_dir": "C:\\Users\\Lesyanis\\Desktop\\Thesis\\Thesis1\\data\\pmiren_processed",
+  "interaction_rows": 1362735,
+  "interaction_by_label_source": {
+    "computational_prediction": 909395,
+    "degradome": 453340
+  },
+  "mirna_sequences": 88252,
+  "mirna_catalog_rows": 88254,
+  "expression_summary_rows": 54963,
+  "degradome_site_rows": 460716,
+  "warnings": [
+    "label=1 solo con Degradome no vacío; predicciones computacionales quedan unlabeled.",
+    "No se generan negativos sintéticos aquí (ausencia ≠ interacción negativa).",
+    "Matrices de expresión se resumen (mean/max RPM); no se expanden a formato largo.",
+    "Las secuencias de blanco/mRNA no vienen en este FTP; solo IDs de target."
+  ],
+  "fasta": {
+    "fasta_files": 323,
+    "records": 88252,
+    "duplicates_kept_first": 10504
+  },
+  "sequence_resolver_keys": 155499
+}

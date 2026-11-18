@@ -2,7 +2,7 @@ import gzip
 import re
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from Bio import SeqIO
 
@@ -16,6 +16,7 @@ MAX_NOVEL_TO_DB = 100
 
 # Entrada de índice: mirbase_id, mimat, species, sequence
 RefEntry = Dict[str, str]
+SeedHits = List[RefEntry]
 
 
 def parse_mirbase_header(description: str) -> Tuple[str, Optional[str], str]:
@@ -64,21 +65,29 @@ def parse_mirbase_header(description: str) -> Tuple[str, Optional[str], str]:
     return mirbase_id, mimat, species.strip() or abbrev
 
 
+def _append_seed_hit(seed_index: Dict[str, SeedHits], seed: str, entry: RefEntry) -> None:
+    """Conserva TODAS las referencias que comparten una semilla (no solo la primera)."""
+    bucket = seed_index.setdefault(seed, [])
+    if any(e.get("mirbase_id") == entry.get("mirbase_id") for e in bucket):
+        return
+    bucket.append(entry)
+
+
 def cargar_referencia_mirbase(
     referencia_filename: str = MIRBASE_MATURE_FILENAME,
-) -> Tuple[Dict[str, RefEntry], Dict[str, RefEntry]]:
+) -> Tuple[Dict[str, RefEntry], Dict[str, SeedHits]]:
     """
     Carga mature.fa una vez.
     Retorna:
       - seq_index: secuencia (T y U) → {mirbase_id, mimat, species}
-      - seed_index: seed nt 2–8 → mismo dict (primer hit)
+      - seed_index: seed nt 2–8 → lista de referencias candidatas
     """
     ruta_ref = SEQUENCES_DIR / referencia_filename
     if not ruta_ref.exists():
         ruta_ref = Path("data") / referencia_filename
 
     seq_index: Dict[str, RefEntry] = {}
-    seed_index: Dict[str, RefEntry] = {}
+    seed_index: Dict[str, SeedHits] = {}
 
     if not ruta_ref.exists():
         demo = {
@@ -88,7 +97,7 @@ def cargar_referencia_mirbase(
         }
         return (
             {"UGACAGAAGAGAGUGAGCAC": demo, "TGACAGAAGAGAGTGAGCAC": demo},
-            {"GACAGAAGAG": demo, "GACAGAA": demo},
+            {"GACAGAA": [demo]},
         )
 
     open_func = gzip.open if str(ruta_ref).endswith(".gz") else open
@@ -102,6 +111,7 @@ def cargar_referencia_mirbase(
                 "mirbase_id": mirbase_id,
                 "mimat": mimat or "",
                 "species": species,
+                "sequence": str(record.seq).upper().replace("U", "T"),
             }
             seq_raw = str(record.seq).upper()
             seq_t = seq_raw.replace("U", "T")
@@ -114,14 +124,52 @@ def cargar_referencia_mirbase(
             if len(seq_t) >= 8:
                 seed_t = seq_t[1:8]
                 seed_u = seq_u[1:8]
-                seed_index.setdefault(seed_t, entry)
-                seed_index.setdefault(seed_u, entry)
+                _append_seed_hit(seed_index, seed_t, entry)
+                _append_seed_hit(seed_index, seed_u, entry)
 
     print(
         f"-> miRBase '{ruta_ref}' indexada: {len(seq_index)//2} secuencias approx, "
         f"{len(seed_index)} seeds."
     )
     return seq_index, seed_index
+
+
+def _count_mismatches(a: str, b: str) -> Optional[int]:
+    a = (a or "").upper().replace("U", "T")
+    b = (b or "").upper().replace("U", "T")
+    if not a or not b:
+        return None
+    n = min(len(a), len(b))
+    if n == 0:
+        return None
+    return sum(1 for i in range(n) if a[i] != b[i]) + abs(len(a) - len(b))
+
+
+def _resolve_seed_hit(seq_norm: str, hits: SeedHits) -> Tuple[str, RefEntry, Optional[int]]:
+    """
+    Evalúa todos los candidatos de una semilla.
+    - 1 hit → match_type=seed, mismatches=None (no se verificó full-length como exact)
+    - varios hits → se elige el de menor Hamming sobre la longitud común;
+      si empatan, match_type=ambiguous.
+    """
+    if not hits:
+        raise ValueError("hits vacío")
+    if len(hits) == 1:
+        only = hits[0]
+        mm = _count_mismatches(seq_norm, only.get("sequence", ""))
+        return "seed", only, mm
+
+    scored = []
+    for h in hits:
+        mm = _count_mismatches(seq_norm, h.get("sequence", ""))
+        scored.append((mm if mm is not None else 10**9, h))
+    scored.sort(key=lambda x: x[0])
+    best_mm, best = scored[0]
+    # Empate en mismatches → ambiguo
+    tied = [h for mm, h in scored if mm == best_mm]
+    if len(tied) > 1:
+        return "ambiguous", best, None if best_mm == 10**9 else best_mm
+    return "seed", best, None if best_mm == 10**9 else best_mm
 
 
 def procesar_clasificacion_desde_db_background(
@@ -206,19 +254,34 @@ def procesar_clasificacion_desde_db_background(
                     total_conocidos += 1
                 else:
                     seed = seq_norm[1:8] if len(seq_norm) >= 8 else seq_norm
-                    seed_entry = seed_index.get(seed) or seed_index.get(seed.replace("T", "U"))
-                    if seed_entry:
+                    hits = seed_index.get(seed) or seed_index.get(seed.replace("T", "U")) or []
+                    if hits:
+                        match_type, seed_entry, mm = _resolve_seed_hit(seq_norm, hits)
+                        # mismatches=None no cabe en Integer NOT NULL del modelo actual:
+                        # usamos -1 como "not_applicable / no verificado full-length exacto"
+                        # cuando no hay conteo fiable; 0 solo si Hamming full-length == 0.
+                        if mm is None:
+                            mm_store = -1
+                            score = 0.55 if match_type == "ambiguous" else 0.65
+                        else:
+                            mm_store = int(mm)
+                            score = 0.85 if mm_store == 0 else max(0.4, 0.75 - 0.05 * mm_store)
+                            if mm_store == 0 and match_type == "seed":
+                                # Misma secuencia completa vía desempate de seed → full_alignment
+                                match_type = "full_alignment"
+                                score = 0.95
+                        species_val = seed_entry.get("species") or "unknown"
                         batch.append(
                             {
                                 "user_id": user_id,
                                 "mirna_id": rep_id or seed_entry["mirbase_id"],
                                 "mirbase_id": seed_entry["mirbase_id"],
                                 "mirna_sequence": seq.upper().replace("T", "U"),
-                                "species": seed_entry["species"],
+                                "species": species_val,
                                 "read_count": read_count,
-                                "match_type": "seed",
-                                "mismatches": 0,
-                                "alignment_score": 0.7,
+                                "match_type": match_type,
+                                "mismatches": mm_store,
+                                "alignment_score": score,
                                 "source_file": summary.archivo,
                             }
                         )
@@ -232,10 +295,10 @@ def procesar_clasificacion_desde_db_background(
                                     "mirna_id": rep_id or f"novel_{total_procesados}",
                                     "mirbase_id": None,
                                     "mirna_sequence": seq.upper().replace("T", "U"),
-                                    "species": None,
+                                    "species": "not_found",
                                     "read_count": read_count,
                                     "match_type": "novel",
-                                    "mismatches": 0,
+                                    "mismatches": -1,
                                     "alignment_score": 0.0,
                                     "source_file": summary.archivo,
                                 },

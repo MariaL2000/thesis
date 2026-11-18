@@ -21,3 +21,10 @@ FTP_download.tar.gz
 
 # Dataset PmiREN generado
 output/
+pmiren_processed/
+Prompt_tesis_okk.txt
+_prompt_extract_log.txt
+
+# Entrenamiento local (matriz grande); conservar artefactos production si se versionan a mano
+data/training/
+data/Visuales/

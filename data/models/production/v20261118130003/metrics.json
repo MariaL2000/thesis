@@ -1,0 +1,85 @@
+{
+  "version": "v20261118130003",
+  "best_model": "logistic_regression",
+  "threshold": 0.9875866055574278,
+  "features": [
+    "complementarity",
+    "mismatches",
+    "delta_g",
+    "accessibility",
+    "match_length",
+    "num_matches",
+    "gaps",
+    "mirna_expression"
+  ],
+  "metrics": {
+    "logistic_regression": {
+      "accuracy": 1.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "sensitivity": 1.0,
+      "specificity": 1.0,
+      "confusion_matrix": {
+        "tn": 3720,
+        "fp": 0,
+        "fn": 0,
+        "tp": 3116
+      },
+      "roc_auc": 1.0,
+      "average_precision": 1.0,
+      "threshold": 0.9875866055574278
+    },
+    "random_forest": {
+      "accuracy": 1.0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "sensitivity": 1.0,
+      "specificity": 1.0,
+      "confusion_matrix": {
+        "tn": 3720,
+        "fp": 0,
+        "fn": 0,
+        "tp": 3116
+      },
+      "roc_auc": 1.0,
+      "average_precision": 1.0,
+      "threshold": 1.0
+    },
+    "majority_baseline": {
+      "accuracy": 0.45582211819777646,
+      "precision": 0.45582211819777646,
+      "recall": 1.0,
+      "f1": 0.6262057877813505,
+      "sensitivity": 1.0,
+      "specificity": 0.0,
+      "confusion_matrix": {
+        "tn": 0,
+        "fp": 3720,
+        "fn": 0,
+        "tp": 3116
+      },
+      "roc_auc": 0.5,
+      "average_precision": 0.45582211819777646
+    }
+  },
+  "label_provenance": {
+    "positives": "PmiREN degradome (label_source=degradome)",
+    "negatives": "synthetic_rewire_within_species",
+    "miRTarBase": "not used in this version",
+    "counts": {
+      "positives": 15000,
+      "negatives": 15000,
+      "sources": {
+        "degradome": 15000,
+        "synthetic_negative": 15000
+      }
+    },
+    "excluded_features": [
+      "seed_match"
+    ],
+    "split": "GroupShuffleSplit by mirna_id (test_size=0.25)"
+  },
+  "artifact": "D:\\Trabajo\\Lesyani\\thesis\\data\\models\\production\\v20261118130003\\model_bundle.joblib"
+}

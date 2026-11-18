@@ -91,12 +91,15 @@ def generar_graficos_analisis(
         plt.figure(figsize=(8, 6))
         x = pd.to_numeric(df_busqueda["delta_g"], errors="coerce")
         y = pd.to_numeric(df_busqueda["complementarity"], errors="coerce")
-        c = pd.to_numeric(df_busqueda.get("ml_probability", 0.5), errors="coerce")
-        sc = plt.scatter(x, y, c=c, cmap="viridis", alpha=0.85, edgecolors="none")
-        plt.colorbar(sc, label="Probabilidad del modelo")
+        if "ml_probability" in df_busqueda.columns:
+            c = pd.to_numeric(df_busqueda["ml_probability"], errors="coerce")
+            sc = plt.scatter(x, y, c=c, cmap="viridis", alpha=0.85, edgecolors="none")
+            plt.colorbar(sc, label="Probabilidad del modelo")
+        else:
+            plt.scatter(x, y, color="#2a6f97", alpha=0.7, edgecolors="none")
         plt.xlabel("ΔG estimado (kcal/mol)")
         plt.ylabel("Complementariedad")
-        plt.title("Energía de unión frente a complementariedad")
+        plt.title("Energía de unión frente a complementariedad (descriptivo)")
         plt.grid(True, linestyle=":", alpha=0.5)
         plt.tight_layout()
         plt.savefig(os.path.join(ruta_base, "delta_g_vs_complementariedad.png"), dpi=160)
@@ -108,9 +111,44 @@ def generar_graficos_analisis(
         plt.bar([str(i) for i in conteo.index], conteo.values, color=["#c45c26", "#1b7f4e"][: len(conteo)])
         plt.xlabel("Seed match (0 = no, 1 = sí)")
         plt.ylabel("Pares")
-        plt.title("Sitios con semilla complementaria")
+        plt.title("Sitios con semilla complementaria (descriptivo, no métrica ML)")
         plt.tight_layout()
         plt.savefig(os.path.join(ruta_base, "seed_match_conteo.png"), dpi=160)
         plt.close()
 
     return ruta_base
+
+
+def generar_graficos_inferencia(
+    user_id: int,
+    transcriptome_id: int,
+    df_busqueda: pd.DataFrame,
+    threshold: float = 0.5,
+) -> str:
+    """Gráficos de una corrida de inferencia (sin reentrenar)."""
+    ruta_base = os.path.join(VISUALS_DIR, f"user_{user_id}_run_{transcriptome_id}")
+    os.makedirs(ruta_base, exist_ok=True)
+
+    if df_busqueda is None or len(df_busqueda) == 0:
+        return ruta_base
+
+    if "ml_probability" not in df_busqueda.columns:
+        # No inventar 0.5: dejar constancia y solo plot descriptivo
+        note = os.path.join(ruta_base, "SIN_PREDICCIONES.txt")
+        with open(note, "w", encoding="utf-8") as fh:
+            fh.write("No hay columna ml_probability; no se grafican predicciones inventadas.\n")
+    else:
+        proba = pd.to_numeric(df_busqueda["ml_probability"], errors="coerce").dropna()
+        plt.figure(figsize=(8, 5))
+        plt.hist(proba, bins=25, color="#3d5a80", edgecolor="white")
+        plt.axvline(threshold, color="crimson", linestyle="--", label=f"umbral={threshold:.2f}")
+        plt.xlabel("Probabilidad del modelo (producción)")
+        plt.ylabel("Candidatos")
+        plt.title("Distribución de ml_probability (inferencia)")
+        plt.legend()
+        plt.tight_layout()
+        plt.savefig(os.path.join(ruta_base, "ml_probability_hist.png"), dpi=160)
+        plt.close()
+
+    # Reutiliza descriptivos (complementariedad / ΔG) sin confundirlos con métricas de test
+    return generar_graficos_analisis(user_id, transcriptome_id, {}, pd.DataFrame(), [], df_busqueda)

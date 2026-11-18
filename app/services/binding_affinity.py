@@ -52,13 +52,22 @@ def reverse_complement(seq: str) -> str:
     return str(Seq(_norm(seq)).reverse_complement())
 
 
-def _pair_kind(top: str, bottom: str) -> str:
-    """top = diana 5'->3'; bottom = base del miRNA que enfrenta (ya en la misma columna)."""
-    if top not in "ACGT" or bottom not in "ACGT":
+def _pair_kind(target_base: str, expected_wc: str) -> str:
+    """
+    Compara la base en la diana con la base WC esperada (RC del miRNA).
+
+    Tras calcular reverse_complement(miRNA), la ventana del mRNA ya está en la
+    misma orientación: un dúplex perfecto implica igualdad posición a posición,
+    NO una segunda prueba de complementariedad.
+    """
+    if target_base not in "ACGT" or expected_wc not in "ACGT":
         return "mismatch"
-    if _COMP.get(top) == bottom:
+    if target_base == expected_wc:
         return "wc"
-    if {top, bottom} == {"G", "T"}:
+    # Wobble G–U: miRNA G espera C en mRNA, pero T también aparea; miRNA U espera A, pero G también.
+    if expected_wc == "C" and target_base == "T":
+        return "wobble"
+    if expected_wc == "A" and target_base == "G":
         return "wobble"
     return "mismatch"
 
@@ -154,7 +163,9 @@ def score_binding(mirna: str, mrna: str, seed_pos: Optional[int] = None) -> Dict
         "num_matches": n_wc,
         "mismatches": n_mismatch,
         "gaps": 0,
-        "indels": n_wobble,
+        # Wobble G-U NO es indel; se cuenta aparte vía n_wobble en match_length.
+        "indels": 0,
+        "wobble_pairs": n_wobble,
         "complementarity": complementarity,
         "alignment_score": align,
         "site_position": int(start),
@@ -173,6 +184,7 @@ def _empty() -> Dict[str, float]:
         "mismatches": 0,
         "gaps": 0,
         "indels": 0,
+        "wobble_pairs": 0,
         "complementarity": 0.0,
         "alignment_score": 0.0,
         "site_position": None,

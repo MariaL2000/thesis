@@ -87,13 +87,59 @@ def write_transcript_index(
 
 
 def parse_gene_id_from_header(header: str) -> Optional[str]:
-    """Heurística simple: gene=XXX o segundo token del header FASTA."""
+    """
+    Extrae gene_id de cabeceras FASTA comunes:
+    - gene=AT1G01010 / gene:AT1G01010 / gene_id=...
+    - locus=... / parent=...
+    - Ath|gene|AT1G01010|...
+    - segundo token si parece ID biológico
+    - si el transcript es AT1G01010.1 → AT1G01010
+    """
+    import re
+
     if not header:
         return None
-    parts = header.replace("|", " ").split()
-    for p in parts:
-        if p.lower().startswith("gene=") or p.lower().startswith("gene:"):
-            return p.split("=", 1)[-1].split(":", 1)[-1]
-    if len(parts) >= 2 and not parts[1].startswith("("):
+    text = header.strip()
+    # Patrones clave=valor
+    for pat in (
+        r"(?i)\bgene(?:_id)?[=:]([A-Za-z0-9._-]+)",
+        r"(?i)\blocus[=:]([A-Za-z0-9._-]+)",
+        r"(?i)\bparent[=:]([A-Za-z0-9._-]+)",
+        r"(?i)\bgene_symbol[=:]([A-Za-z0-9._-]+)",
+    ):
+        m = re.search(pat, text)
+        if m:
+            return m.group(1)
+
+    # Tokens separados por | (Ensembl / Phytozome / NCBI-ish)
+    pipe_parts = [p for p in text.split("|") if p.strip()]
+    for i, p in enumerate(pipe_parts):
+        if p.lower() in {"gene", "geneid", "locus"} and i + 1 < len(pipe_parts):
+            return pipe_parts[i + 1].split()[0]
+
+    tid = text.split()[0] if text.split() else ""
+    # Isoforma → gen (AT1G01010.1, Os01t... .1)
+    if re.match(r"^AT[1-5MC]G\d+\.\d+$", tid, re.I):
+        return tid.rsplit(".", 1)[0]
+    if re.search(r"\.\d+$", tid) and tid.count(".") == 1 and len(tid) <= 40:
+        return tid.rsplit(".", 1)[0]
+
+    parts = text.replace("|", " ").split()
+    if len(parts) >= 2 and not parts[1].startswith("(") and len(parts[1]) <= 64:
         return parts[1]
     return None
+
+
+def load_transcript_gene_map(index_path: Path) -> dict[str, str]:
+    """transcript_id → gene_id desde el índice en disco."""
+    out: dict[str, str] = {}
+    if not index_path or not Path(index_path).exists():
+        return out
+    with open(index_path, "r", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        for row in reader:
+            tid = (row.get("transcript_id") or "").strip()
+            gid = (row.get("gene_id") or "").strip()
+            if tid and gid:
+                out[tid] = gid
+    return out

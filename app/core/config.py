@@ -41,8 +41,10 @@ LABEL_SOURCE_COMPUTATIONAL = "computational_prediction"
 LABEL_SOURCE_SYNTHETIC_NEGATIVE = "synthetic_negative"
 LABEL_SOURCE_UNLABELED = "unlabeled"
 
-# Dataset PmiREN (offline, compacto en disco)
-PMIREN_DATASET_DIR = DATA_DIR / "pmiren_dataset"
+# Dataset PmiREN (offline, compacto en disco; NO va a PostgreSQL)
+PMIREN_DATASET_DIR = DATA_DIR / "pmiren_dataset" / "current"
+TRAINING_DIR = DATA_DIR / "training"
+PRODUCTION_MODELS_DIR = MODELS_DIR / "production"
 
 
 def user_dir(user_id: int) -> Path:

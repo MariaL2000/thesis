@@ -1,44 +1,30 @@
-# Pipeline miRNA–mRNA (sequía) — API FastAPI
+# Pipeline miRNA–mRNA — API FastAPI
 
-Sistema para identificar y priorizar posibles interacciones miRNA–mRNA a partir de small RNA-seq y un transcriptoma, con QC, comparación contra miRBase (`mature.fa`), extracción de características y Machine Learning.
+Sistema para identificar y priorizar interacciones miRNA–mRNA a partir de small RNA-seq y un transcriptoma: QC (Cutadapt), miRBase, features de unión, y **inferencia ML con modelos entrenados offline** sobre PmiREN (degradome).
 
-SQLite en local; PostgreSQL en la nube más adelante. Por límites de almacenamiento (≈500 MB–1 GB), **las secuencias viven en disco** y la DB solo guarda metadatos, matches e interacciones.
+SQLite en local; PostgreSQL en la nube (p. ej. Render). Las secuencias y el dataset científico (~95 MB) viven en **disco**; la DB solo guarda metadatos, matches e interacciones de usuario.
 
 ---
 
-## Qué se hizo (rectificación)
+## Arquitectura ML (importante)
 
-### Política de almacenamiento
+| Fase | Qué hace | Dónde |
+|---|---|---|
+| **A. Offline** | Prepara dataset PmiREN + entrena + versiona artefactos | `scripts/prepare_training_dataset.py`, `scripts/train_offline.py` |
+| **B. Despliegue** | Copia `data/models/production/` al entorno | joblib + `metrics.json` + `current_version.txt` |
+| **C. Online** | Usuario sube datos → candidatos → **solo infiere** | `POST /api/v1/ml/predecir-interacciones/{user_id}` |
 
-| En disco (`data/`) | En DB (SQLite / futuro PostgreSQL) |
-|---|---|
-| FASTA/FASTQ crudos (`Secuencias/user_{id}/raw/`) | `User`, `InputFile`, `ValidationReport`, jobs |
-| Lecturas colapsadas `seq → count` (`.tsv`) | `MirnaInputSummary` (ruta + conteos) |
-| Índice de transcritos (`.tsv`) | `TranscriptRecord` (id, gene, length; **sin secuencia**) |
-| `mature.fa` + modelos / plots | `IdentifiedMirna`, `InteractionCandidate`, `MLModelRun` |
-
-### Pipeline
-
-1. **Upload** — 2 entradas obligatorias (miRNA + transcriptoma), 1 archivo c/u, máx 1 GB, formatos FASTA / FASTQ / GZ.
-2. **Validación** — peek estructural (~200 lecturas) + QC completo en background; consultable por GET.
-3. **QC miRNA** — adaptadores Illumina, filtro 18–25 nt (configurable), colapsado a disco.
-4. **miRBase** — índice hash de `mature.fa`; en DB solo matches + top-100 novel.
-5. **Interacciones** — pares candidatos + features; negativas sintéticas (`label_source=synthetic_negative`); resto `unlabeled`.
-6. **ML** — Logistic Regression + Random Forest sobre filas etiquetadas; métricas en `MLModelRun`; plots con Matplotlib.
-
-### Cambios importantes respecto al código anterior
-
-- Ya **no** se guardan millones de lecturas en tablas fila a fila.
-- Ya **no** se trunca el input con `max_records`.
-- El ML **no** usa etiquetas aleatorias (`np.random`).
-- Cada etapa tiene GET para ver progreso/resultados.
+- El backend **no** reentrena con cada análisis.
+- **No** usa proxy `seed_match` como etiqueta biológica.
+- `seed_match` **no** entra en el vector X (`app/core/ml_features.py`).
+- Etiquetas positivas científicas: **degradome PmiREN** (no miRTarBase; cobertura vegetal insuficiente).
+- Negativos de entrenamiento: sintéticos documentados (rewire + features de predicciones unlabeled).
 
 ---
 
 ## Requisitos
 
-- Python 3.10+ recomendado  
-- Dependencias en `requirements.txt`
+Python 3.10+ y dependencias:
 
 ```powershell
 cd D:\Trabajo\Lesyani\thesis
@@ -47,11 +33,38 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
+Dataset científico (opcional para inferencia; obligatorio para reentrenar):
+
+- Colocar/extraer en `data/pmiren_dataset/current/` (o junction a `pmiren_processed/`).
+- Debe incluir al menos `interactions.csv.gz`.
+
 ---
 
-## Arranque
+## Entrenamiento offline
 
-Tras cambios de esquema, borra la DB local y levanta la API:
+```powershell
+python scripts/prepare_training_dataset.py --max-positives 12000
+python scripts/train_offline.py
+```
+
+Salidas:
+
+- `data/training/training_matrix.parquet` + `dataset_validation_report.json`
+- `data/models/production/<version>/model_bundle.joblib`
+- `data/models/production/current_version.txt`
+- `data/models/production/latest_metrics.json`
+
+Comprobar:
+
+```powershell
+# Tras levantar la API
+curl http://127.0.0.1:8000/api/v1/ml/modelo-status
+curl http://127.0.0.1:8000/health
+```
+
+---
+
+## Arranque API
 
 ```powershell
 Remove-Item .\analisis_bio.db -ErrorAction SilentlyContinue
@@ -60,169 +73,61 @@ python -m uvicorn app.main:app --reload
 
 - API: http://127.0.0.1:8000  
 - Swagger: http://127.0.0.1:8000/docs  
-- Health: `GET /` → mensaje de OK  
-
-Al iniciar, `create_all` crea las tablas nuevas.
+- Visuales estáticos (Next.js): http://127.0.0.1:8000/static/visuals/  
+- CORS habilitado para `localhost:3000` / `3001`
 
 ---
 
-## Fixtures de demo
+## Flujo online (orden)
 
-Incluidas en el repo:
+1. `POST /api/v1/upload-inputs/` — miRNA + transcriptoma  
+2. `GET /api/v1/validation-status/{user_id}` — QC (adaptador Illumina TruSeq Small RNA 3' con tolerancia a errores)  
+3. `POST /api/v1/mirbase/comparar-guardados/` → estadísticas de clasificación  
+4. `POST /api/v1/interaction/calcular-interacciones` → candidatos + features  
+5. `POST /api/v1/ml/predecir-interacciones/{user_id}` — **inferencia** (falla 503 si no hay artefacto)  
+6. Informe / plots / métricas
 
-| Archivo | Uso |
+Fixtures: `data/fixtures/demo_mirna.fa`, `data/fixtures/demo_transcriptome.fa`.
+
+---
+
+## Política de almacenamiento
+
+| En disco | En DB |
 |---|---|
-| `data/fixtures/demo_mirna.fa` | Entrada 1 (miRNA / sRNA) |
-| `data/fixtures/demo_transcriptome.fa` | Entrada 2 (mRNA) |
-| `data/Secuencias/mature.fa` | Referencia miRBase mínima (arroz/Arabidopsis) |
-
-Sustituye `mature.fa` por el completo de miRBase cuando tengas el archivo real.
+| FASTA/FASTQ crudos, colapsados, índices | `User`, `InputFile`, `ValidationReport`, jobs |
+| Dataset PmiREN (~95 MB) | **No** — solo fuente de entrenamiento |
+| Artefactos ML (`data/models/production/`) | Metadatos de corridas de inferencia en `MLModelRun` |
+| Plots en `data/Visuales/` | Rutas / resúmenes |
 
 ---
 
-## Cómo probar todo (orden recomendado)
+## Despliegue en Render (notas)
 
-Usa Swagger o `curl` / Postman. En cada POST anota el `user_id` (si envías `0`, se crea uno nuevo).
+1. Incluir en el release (o volumen persistente) `data/models/production/` con al menos una versión y `current_version.txt`.  
+2. **No** subir el dataset de 95 MB a PostgreSQL ni descargarlo en cada deploy.  
+3. El storage efímero de Render no sirve para conservar modelos entre reinicios: usa disco persistente o empaqueta artefactos pequeños en el repo.  
+4. Healthcheck: `GET /health` (reporta `model_available`).  
+5. Si no hay modelo válido, la API **no** inventa probabilidades: responde error explícito.
 
-### 1) Subir entradas
+---
 
-`POST /api/v1/upload-inputs/`
-
-- Form:
-  - `user_id` = `0` (primera vez)
-  - `min_len_mirna` = `18`
-  - `max_len_mirna` = `25`
-  - `mirna_file` = `data/fixtures/demo_mirna.fa`
-  - `transcriptome_file` = `data/fixtures/demo_transcriptome.fa`
-
-Respuesta útil:
-
-- `user_id`
-- `validation_get` → ruta del GET de validación
-- `input_summary_get`
-
-Ejemplo con curl (PowerShell):
+## Tests
 
 ```powershell
-curl -X POST "http://127.0.0.1:8000/api/v1/upload-inputs/" `
-  -F "user_id=0" `
-  -F "min_len_mirna=18" `
-  -F "max_len_mirna=25" `
-  -F "mirna_file=@data/fixtures/demo_mirna.fa" `
-  -F "transcriptome_file=@data/fixtures/demo_transcriptome.fa"
-```
-
-### 2) Ver validación / QC (polling)
-
-`GET /api/v1/validation-status/{user_id}`
-
-Estados típicos: `procesando` → `completado` (o `error` / `parcial`).
-
-Cuando `status` sea `completado` verás:
-
-- `validaciones` (format/size/structure, `looks_like_mirna`, calidad)
-- `mirna_summary` (únicos, descartados, ruta del TSV colapsado)
-- `transcriptome_summary`
-- `next_steps`
-
-También: `GET /api/v1/input-summary/{user_id}`
-
-### 3) Comparar con miRBase
-
-Asegúrate de tener `data/Secuencias/mature.fa` (copia completa de miRBase). El parser lee cabeceras del tipo:
-
-`cel-let-7-5p MIMAT0000001 Caenorhabditis elegans let-7-5p`
-
-y rellena `mirbase_id` + `species` (nombre completo) en matches **exact** y **seed**.
-
-`POST /api/v1/mirbase/comparar-guardados/`
-
-- Form: `user_id` = el de tu sesión
-
-Luego: `GET /api/v1/mirbase/estadisticas-clasificacion/{user_id}`
-
-Espera `status: completado` y revisa `tabla_muestra_resultados` (`mirbase_id`, `species`, `match_type`).
-
-### 4) Interacciones (si se quedaba cargando)
-
-El sitio en el mRNA se busca como **complemento reverso del seed** (no la misma secuencia). Además hay tope de miRNAs/transcritos para que el job termine.
-
-`POST /api/v1/interaction/calcular-interacciones` → `GET /api/v1/interaction/estadisticas-interaccion/{user_id}`
-
-Si `status` es `error`, mira `mensaje` / `detalle_error` del job.
-
-### 5) Machine Learning
-
-Regresión logística y Random Forest se comparan porque el dataset es tabular y de tamaño moderado: la logística muestra el peso lineal de cada feature (coeficientes) y el bosque captura relaciones no lineales (importancia Gini). Cada entrenamiento reutiliza los pares ya etiquetados de ese usuario.
-
-`POST /api/v1/ml/entrenar-interacciones/{user_id}`
-
-Luego: `GET /api/v1/ml/metricas/{user_id}`
-
-Gráficos en `data/Visuales/user_{id}_run_{transcriptome_id}/`:
-ROC, precision-recall, importancia, histograma de complementariedad, ΔG vs complementariedad y conteo de seed match.
-
-Hay que volver a calcular interacciones para que ΔG y complementariedad salgan del dúplex (Biopython + NumPy), no de la fórmula anterior.
-
-### 6) PDF de la búsqueda actual
-
-`GET /api/v1/report/{user_id}` devuelve el schema (conteos, métricas, pares top, lista de gráficos).
-
-`GET /api/v1/report/{user_id}/pdf` descarga el PDF de esa búsqueda.
-
-La variante con nivel de evidencia es `POST /api/v1/ml/pipeline-completo/{user_id}` (usa el mismo entrenamiento y añade la etiqueta de evidencia).
-
----
-
-## Estructura del proyecto
-
-```
-app/
-  main.py
-  core/config.py          # rutas, límites, labels
-  models/models.py        # esquema DB mínimo
-  schemas/schemas.py      # respuestas Pydantic
-  api/v1/endpoints/
-    analysis.py           # upload + validation GET + input-summary
-    mirbase_analysis.py
-    interaction_analysis.py
-    mml_interaction.py
-    validation.py         # ML + plots
-  services/
-    inputs_service.py     # upload, peek, QC, colapsado
-    disk_store.py         # TSV colapsado / índice
-    mirbase_service.py
-    interaction_service.py
-    mml_service.py
-    binding_affinity.py   # complementariedad y ΔG
-    plots_service.py
-    report_service.py
-    validation.py
-    database.py
-data/
-  fixtures/               # demos
-  Secuencias/             # mature.fa + user_{id}/raw|processed
-  Visuales/               # curvas ROC / importancia
+python -m pytest tests/ -q
+# o smoke directo:
+python -c "from tests.test_adapter_trim import *; test_exact_adapter_trim(); print('ok')"
 ```
 
 ---
 
-## Notas para la tesis / producción
+## Documentación detallada
 
-- **Rango de longitud**: default 18–25 nt; opcional hasta 30 para plantas. Evitar 40–50 como default.
-- **Etiquetas ML**: no marcar como negativas todos los pares sin evidencia. Hoy: negativas sintéticas (sin seed) + unlabeled; positivas de evidencia se pueden añadir después (`label_source=evidence`).
-- **ΔG / accesibilidad**: placeholders documentados hasta integrar herramienta real (p. ej. ViennaRNA).
-- **Cloud**: migrar `DATABASE_URL` en `database.py` a PostgreSQL; mantener secuencias en disco/objeto storage, no en la DB.
+Ver **[DOCUMENTACION_TECNICA_COMPLETA.md](DOCUMENTACION_TECNICA_COMPLETA.md)** (arquitectura, endpoints, servicios, etiquetas, limitaciones).
 
----
+Para reconstruir el dataset desde el FTP PmiREN:
 
-## Checklist rápido
-
-- [ ] venv + `pip install -r requirements.txt`
-- [ ] Borrar `analisis_bio.db` tras cambios de modelos
-- [ ] `uvicorn` + `/docs`
-- [ ] Upload con fixtures
-- [ ] GET validation-status → `completado`
-- [ ] miRBase → estadísticas
-- [ ] Interacciones → estadísticas
-- [ ] ML → métricas (y plots si usas pipeline-completo)
+```powershell
+python build_pmiren_dataset.py --input FTP_download --output output/pmiren_dataset
+```

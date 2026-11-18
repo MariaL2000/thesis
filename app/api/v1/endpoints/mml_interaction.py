@@ -3,21 +3,55 @@ from sqlalchemy.orm import Session
 
 from app.models.models import MLModelRun, TranscriptomeReport, User
 from app.services.database import get_db
-from app.services.mml_service import entrenar_comparar_modelos_ml_background
+from app.services.mml_service import predecir_con_modelo_produccion_background
+from app.services.model_registry import bundle_status, read_latest_metrics
 
 router = APIRouter(prefix="/ml", tags=["Machine Learning"])
 
 
+@router.get("/modelo-status")
+def estado_modelo_produccion():
+    """Comprueba si existe un artefacto offline válido para inferencia."""
+    status = bundle_status()
+    latest = read_latest_metrics()
+    return {
+        "status": "disponible" if status.get("available") else "no_disponible",
+        **status,
+        "latest_metrics_file": latest,
+        "entrenamiento_offline": {
+            "prepare": "python scripts/prepare_training_dataset.py",
+            "train": "python scripts/train_offline.py",
+        },
+    }
+
+
 @router.post("/entrenar-interacciones/{user_id}")
-async def iniciar_entrenamiento_ml(
+@router.post("/predecir-interacciones/{user_id}")
+async def iniciar_inferencia_ml(
     user_id: int,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
+    """
+    Inferencia con el modelo de producción (entrenado offline).
+    No reentrena ni usa etiquetas proxy. El path /entrenar-interacciones
+    se conserva por compatibilidad con clientes existentes.
+    """
     try:
         user = db.query(User).filter_by(id=user_id).first()
         if not user:
             raise HTTPException(status_code=404, detail=f"El usuario con ID {user_id} no está registrado.")
+
+        status = bundle_status()
+        if not status.get("available"):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "modelo_no_disponible",
+                    "mensaje": status.get("error"),
+                    "hint": "Entrena offline con scripts/prepare_training_dataset.py y scripts/train_offline.py",
+                },
+            )
 
         transcriptome = (
             db.query(TranscriptomeReport)
@@ -32,26 +66,32 @@ async def iniciar_entrenamiento_ml(
             )
 
         background_tasks.add_task(
-            entrenar_comparar_modelos_ml_background, user_id, transcriptome.id
+            predecir_con_modelo_produccion_background, user_id, transcriptome.id
         )
 
         return {
             "status": "procesando",
+            "mode": "inference_only",
             "user_id": user_id,
             "transcriptome_id": transcriptome.id,
-            "message": f"ML iniciado para usuario {user_id} (transcriptoma #{transcriptome.id}).",
+            "model_version": status.get("version"),
+            "message": (
+                f"Inferencia ML iniciada para usuario {user_id} "
+                f"con modelo {status.get('version')} (sin reentrenar)."
+            ),
             "metrics_get": f"/api/v1/ml/metricas/{user_id}",
+            "model_status_get": "/api/v1/ml/modelo-status",
         }
 
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error al iniciar ML: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Error al iniciar inferencia ML: {str(e)}")
 
 
 @router.get("/metricas/{user_id}")
 def obtener_metricas_ml(user_id: int, db: Session = Depends(get_db)):
-    """GET de métricas / runs de ML cuando el entrenamiento termina."""
+    """GET de métricas / runs (inferencia online + métricas offline si existen)."""
     runs = (
         db.query(MLModelRun)
         .filter_by(user_id=user_id)
@@ -59,17 +99,20 @@ def obtener_metricas_ml(user_id: int, db: Session = Depends(get_db)):
         .limit(20)
         .all()
     )
-    if not runs:
+    offline = read_latest_metrics()
+    if not runs and not offline:
         return {
             "status": "pendiente",
             "user_id": user_id,
-            "mensaje": "Aún no hay corridas de ML para este usuario.",
+            "mensaje": "Aún no hay corridas de ML ni artefactos offline.",
             "runs": [],
+            "offline_training": None,
         }
 
     return {
-        "status": "completado",
+        "status": "completado" if runs or offline else "pendiente",
         "user_id": user_id,
+        "offline_training": offline,
         "runs": [
             {
                 "model_version": r.model_version,
@@ -85,6 +128,7 @@ def obtener_metricas_ml(user_id: int, db: Session = Depends(get_db)):
                 "pr_auc": r.pr_auc,
                 "trained_at": r.trained_at,
                 "plots_dir": r.plots_dir,
+                "mode": "inference" if (r.training_dataset or "").startswith("offline_") else "legacy",
             }
             for r in runs
         ],

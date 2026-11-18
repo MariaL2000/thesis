@@ -36,22 +36,23 @@ from app.services.disk_store import (
     write_transcript_index,
 )
 
+from app.services.adapter_trim import (
+    ADAPTER_ILLUMINA_SMALLRNA_3P,
+    TrimStats,
+    trim_and_filter,
+    trim_3prime_adapter,
+)
+
 SEQUENCES_DIR.mkdir(parents=True, exist_ok=True)
 
-# Adaptador 3' Illumina Small RNA (TruSeq)
-ADAPTADOR_ILLUMINA = "TGGAATTCTCGGGTGCCAAGG"
+# Compatibilidad: mismo adaptador TruSeq Small RNA 3'
+ADAPTADOR_ILLUMINA = ADAPTER_ILLUMINA_SMALLRNA_3P
 
 
 def limpiar_adaptador_si_existe(secuencia: str) -> str:
-    if ADAPTADOR_ILLUMINA in secuencia:
-        idx = secuencia.find(ADAPTADOR_ILLUMINA)
-        if idx >= 16:
-            return secuencia[:idx]
-    for i in range(len(ADAPTADOR_ILLUMINA), 6, -1):
-        sub = ADAPTADOR_ILLUMINA[:i]
-        if secuencia.endswith(sub) and len(secuencia) - i >= 16:
-            return secuencia[:-i]
-    return secuencia
+    """API legacy: recorte 3' con tolerancia a errores (Cutadapt/fallback)."""
+    trimmed, _detected, _backend = trim_3prime_adapter(secuencia, adapter=ADAPTADOR_ILLUMINA)
+    return trimmed
 
 
 def _detect_format(filename: str) -> str:
@@ -225,8 +226,13 @@ def peek_validacion_estructura(
                     invalid += 1
                 else:
                     if role == "mirna":
-                        cleaned = limpiar_adaptador_si_existe(seq.replace("N", ""))
-                        if min_len_mirna <= len(cleaned) <= max_len_mirna:
+                        cleaned, _info = trim_and_filter(
+                            seq,
+                            min_len=min_len_mirna,
+                            max_len=max_len_mirna,
+                            adapter=ADAPTADOR_ILLUMINA,
+                        )
+                        if cleaned is not None:
                             len_in_range += 1
                     elif len(seq) >= 50:
                         len_in_range += 1
@@ -352,6 +358,11 @@ def procesar_y_guardar_muestreo_input(
         if is_mirna:
             mirna_colapsado: Dict[str, Dict] = {}
             lengths = []
+            trim_stats = TrimStats()
+            # Permitir hasta EXTENDED_MAX_LEN_MIRNA vía parámetro; default del caller
+            max_len_use = max_len_mirna
+            # Prompt: descartar <16 nt tras recorte; no bajar el mínimo pedido por el usuario.
+            min_len_use = max(int(min_len_mirna), 16)
 
             with _open_seq_file(path_obj) as handle:
                 for record in SeqIO.parse(handle, format_hint):
@@ -369,28 +380,43 @@ def procesar_y_guardar_muestreo_input(
                         descartados += 1
                         continue
 
-                    secuencia = secuencia.replace("N", "")
-                    secuencia = limpiar_adaptador_si_existe(secuencia)
-                    longitud = len(secuencia)
-
-                    if not (min_len_mirna <= longitud <= max_len_mirna):
+                    cleaned, info = trim_and_filter(
+                        secuencia,
+                        min_len=min_len_use,
+                        max_len=max_len_use,
+                        adapter=ADAPTADOR_ILLUMINA,
+                        max_error_rate=0.1,
+                        min_overlap=6,
+                        stats=trim_stats,
+                    )
+                    if cleaned is None:
                         descartados += 1
                         continue
 
+                    longitud = len(cleaned)
                     lengths.append(longitud)
-                    if secuencia in mirna_colapsado:
-                        mirna_colapsado[secuencia]["read_count"] += 1
+                    if cleaned in mirna_colapsado:
+                        mirna_colapsado[cleaned]["read_count"] += 1
                     else:
-                        mirna_colapsado[secuencia] = {
+                        mirna_colapsado[cleaned] = {
                             "read_count": 1,
                             "representative_id": mirna_id,
+                            "sequence_original": info.get("sequence_original") or secuencia,
                         }
 
             collapsed_path = collapsed_reads_path(user_id, path_obj.name)
             unique_n = write_collapsed_reads(collapsed_path, mirna_colapsado)
+            # Stats de adaptador junto al colapsado
+            stats_path = collapsed_path.with_name(collapsed_path.stem + "_adapter_qc.json")
+            import json as _json
+
+            stats_path.write_text(
+                _json.dumps(trim_stats.as_dict(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
             reads_after_qc = sum(v["read_count"] for v in mirna_colapsado.values())
             looks_like_mirna = unique_n > 0 and (
-                statistics.median(lengths) <= max_len_mirna if lengths else False
+                statistics.median(lengths) <= max_len_use if lengths else False
             )
 
             # Reemplazar resumen previo del mismo archivo
@@ -520,9 +546,17 @@ def procesar_y_guardar_muestreo_input(
             warn = ""
             if role == "mirna" and looks_like_mirna is False:
                 warn = " Advertencia: el perfil de longitudes no parece miRNA/sRNA típico."
+            adapter_note = ""
+            if is_mirna and "trim_stats" in locals():
+                st = trim_stats.as_dict()
+                adapter_note = (
+                    f" Adaptador={st.get('adapter_used')} backend={st.get('cutadapt_backend')}; "
+                    f"detectados={st.get('adapter_detected')}, recortados={st.get('trimmed')}, "
+                    f"cortos={st.get('discarded_too_short')}, largos={st.get('discarded_too_long')}."
+                )
             validation.detail = (
                 f"QC completo. Leídos={total_leidos}, descartados={descartados}, "
-                f"persistidos(metadatos)={registros_guardados}.{warn}"
+                f"persistidos(metadatos)={registros_guardados}.{adapter_note}{warn}"
             )
             validation.completed_at = datetime.now(timezone.utc)
 

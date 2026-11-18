@@ -1,0 +1,17 @@
+{
+  "positives": "PmiREN degradome (label_source=degradome)",
+  "negatives": "synthetic_rewire_within_species",
+  "miRTarBase": "not used in this version",
+  "counts": {
+    "positives": 12000,
+    "negatives": 12000,
+    "sources": {
+      "degradome": 12000,
+      "synthetic_negative": 12000
+    }
+  },
+  "excluded_features": [
+    "seed_match"
+  ],
+  "split": "GroupShuffleSplit by mirna_id (test_size=0.25)"
+}
