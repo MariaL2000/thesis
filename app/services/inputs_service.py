@@ -37,21 +37,26 @@ from app.services.disk_store import (
 )
 
 from app.services.adapter_trim import (
-    ADAPTER_ILLUMINA_SMALLRNA_3P,
-    TrimStats,
+    load_adapter_sequence,
+    run_cutadapt_file,
     trim_and_filter,
     trim_3prime_adapter,
 )
+from app.services.job_progress import set_job_progress
 
 SEQUENCES_DIR.mkdir(parents=True, exist_ok=True)
 
-# Compatibilidad: mismo adaptador TruSeq Small RNA 3'
-ADAPTADOR_ILLUMINA = ADAPTER_ILLUMINA_SMALLRNA_3P
+def _adapter_sequence() -> str:
+    return load_adapter_sequence()
+
+
+# Compatibilidad: se relee el FASTA para tomar cambios sin reiniciar
+ADAPTADOR_ILLUMINA = _adapter_sequence()
 
 
 def limpiar_adaptador_si_existe(secuencia: str) -> str:
     """API legacy: recorte 3' con tolerancia a errores (Cutadapt/fallback)."""
-    trimmed, _detected, _backend = trim_3prime_adapter(secuencia, adapter=ADAPTADOR_ILLUMINA)
+    trimmed, _detected, _backend = trim_3prime_adapter(secuencia, adapter=_adapter_sequence())
     return trimmed
 
 
@@ -184,6 +189,14 @@ def _open_seq_file(path_obj: Path):
     return gzip.open(path_obj, "rt") if is_gz else open(path_obj, "rt")
 
 
+def _count_records(path_obj: Path, format_hint: str) -> int:
+    total = 0
+    with _open_seq_file(path_obj) as handle:
+        for _record in SeqIO.parse(handle, format_hint):
+            total += 1
+    return total
+
+
 def _seq_format_hint(filename_lower: str) -> str:
     if "fastq" in filename_lower or filename_lower.endswith(".fq") or filename_lower.endswith(".fq.gz"):
         return "fastq"
@@ -230,7 +243,7 @@ def peek_validacion_estructura(
                             seq,
                             min_len=min_len_mirna,
                             max_len=max_len_mirna,
-                            adapter=ADAPTADOR_ILLUMINA,
+                            adapter=_adapter_sequence(),
                         )
                         if cleaned is not None:
                             len_in_range += 1
@@ -358,19 +371,37 @@ def procesar_y_guardar_muestreo_input(
         if is_mirna:
             mirna_colapsado: Dict[str, Dict] = {}
             lengths = []
-            trim_stats = TrimStats()
-            # Permitir hasta EXTENDED_MAX_LEN_MIRNA vía parámetro; default del caller
             max_len_use = max_len_mirna
-            # Prompt: descartar <16 nt tras recorte; no bajar el mínimo pedido por el usuario.
             min_len_use = max(int(min_len_mirna), 16)
+            adapter = _adapter_sequence()
 
-            with _open_seq_file(path_obj) as handle:
-                for record in SeqIO.parse(handle, format_hint):
+            set_job_progress(user_id, tipo_archivo, 5, "Contando lecturas miRNA", path_obj.name)
+            expected = _count_records(path_obj, format_hint)
+            set_job_progress(
+                user_id, tipo_archivo, 15, f"Cutadapt sobre {expected} lecturas", path_obj.name
+            )
+
+            trimmed_name = f"cutadapt_{path_obj.stem}.fastq" if format_hint == "fastq" else f"cutadapt_{path_obj.stem}.fasta"
+            trimmed_path = user_processed_dir(user_id) / trimmed_name
+            report_path = user_processed_dir(user_id) / f"cutadapt_{path_obj.stem}_report.txt"
+            cutadapt_stats = run_cutadapt_file(
+                path_obj,
+                trimmed_path,
+                report_path,
+                min_len=min_len_use,
+                max_len=max_len_use,
+                adapter=adapter,
+            )
+            set_job_progress(user_id, tipo_archivo, 70, "Colapsando lecturas recortadas", path_obj.name)
+
+            trimmed_hint = "fastq" if format_hint == "fastq" else "fasta"
+            with open(trimmed_path, "rt", encoding="utf-8", errors="replace") as handle:
+                for record in SeqIO.parse(handle, trimmed_hint):
                     total_leidos += 1
                     mirna_id = record.id.split()[0]
-                    secuencia = str(record.seq).upper().strip()
+                    secuencia = str(record.seq).upper().strip().replace("U", "T")
 
-                    if format_hint == "fastq" and record.letter_annotations.get("phred_quality"):
+                    if trimmed_hint == "fastq" and record.letter_annotations.get("phred_quality"):
                         quals = record.letter_annotations["phred_quality"]
                         if quals:
                             quality_sum += sum(quals) / len(quals)
@@ -379,39 +410,31 @@ def procesar_y_guardar_muestreo_input(
                     if not secuencia or secuencia.count("N") > 2 or any(c not in "ACGTUN" for c in secuencia):
                         descartados += 1
                         continue
-
-                    cleaned, info = trim_and_filter(
-                        secuencia,
-                        min_len=min_len_use,
-                        max_len=max_len_use,
-                        adapter=ADAPTADOR_ILLUMINA,
-                        max_error_rate=0.1,
-                        min_overlap=6,
-                        stats=trim_stats,
-                    )
-                    if cleaned is None:
+                    if not (min_len_use <= len(secuencia) <= max_len_use):
                         descartados += 1
                         continue
 
-                    longitud = len(cleaned)
+                    longitud = len(secuencia)
                     lengths.append(longitud)
-                    if cleaned in mirna_colapsado:
-                        mirna_colapsado[cleaned]["read_count"] += 1
+                    if secuencia in mirna_colapsado:
+                        mirna_colapsado[secuencia]["read_count"] += 1
                     else:
-                        mirna_colapsado[cleaned] = {
+                        mirna_colapsado[secuencia] = {
                             "read_count": 1,
                             "representative_id": mirna_id,
-                            "sequence_original": info.get("sequence_original") or secuencia,
                         }
+
+            total_original = int(cutadapt_stats.get("total_reads_processed") or expected or total_leidos)
+            descartados = max(total_original - sum(v["read_count"] for v in mirna_colapsado.values()), 0)
+            total_leidos = total_original
 
             collapsed_path = collapsed_reads_path(user_id, path_obj.name)
             unique_n = write_collapsed_reads(collapsed_path, mirna_colapsado)
-            # Stats de adaptador junto al colapsado
             stats_path = collapsed_path.with_name(collapsed_path.stem + "_adapter_qc.json")
             import json as _json
 
             stats_path.write_text(
-                _json.dumps(trim_stats.as_dict(), ensure_ascii=False, indent=2),
+                _json.dumps(cutadapt_stats, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             reads_after_qc = sum(v["read_count"] for v in mirna_colapsado.values())
@@ -440,13 +463,22 @@ def procesar_y_guardar_muestreo_input(
             longitudes_validas = []
             prefijos_counts: Dict[str, int] = {}
             index_rows = []
+            pre_mirna_anotados = 0
             user_processed_dir(user_id)
+            set_job_progress(user_id, tipo_archivo, 5, "Contando transcritos", path_obj.name)
+            expected_tx = _count_records(path_obj, format_hint)
+            set_job_progress(
+                user_id, tipo_archivo, 10, f"Indexando {expected_tx} transcritos", path_obj.name
+            )
 
             with _open_seq_file(path_obj) as handle:
                 for record in SeqIO.parse(handle, format_hint):
                     total_leidos += 1
                     tid = record.id.split()[0]
                     secuencia = str(record.seq).upper().strip()
+                    header = record.description or ""
+                    if "transcript_biotype:pre_miRNA" in header or "gene_biotype:pre_miRNA" in header:
+                        pre_mirna_anotados += 1
 
                     if not secuencia or any(c not in "ACGTUN" for c in secuencia):
                         descartados += 1
@@ -460,19 +492,36 @@ def procesar_y_guardar_muestreo_input(
                     longitudes_validas.append(longitud)
                     prefijo = tid[:6]
                     prefijos_counts[prefijo] = prefijos_counts.get(prefijo, 0) + 1
-                    gene_id = parse_gene_id_from_header(record.description)
+                    gene_id = parse_gene_id_from_header(header)
                     index_rows.append(
                         {
                             "transcript_id": tid,
                             "gene_id": gene_id,
                             "length_bp": longitud,
                             "file_offset": None,
-                            "annotation": (record.description or "")[:500],
+                            "annotation": header[:500],
                         }
                     )
+                    if expected_tx and total_leidos % 2000 == 0:
+                        pct = 10 + 70 * min(total_leidos / expected_tx, 1)
+                        set_job_progress(
+                            user_id,
+                            tipo_archivo,
+                            pct,
+                            f"Transcritos {total_leidos}/{expected_tx}",
+                            path_obj.name,
+                            total_leidos,
+                        )
 
             if not longitudes_validas:
-                raise ValueError(f"El archivo de transcriptoma {path_obj.name} no contiene registros válidos.")
+                raise ValueError(
+                    f"El archivo de transcriptoma {path_obj.name} no contiene registros válidos."
+                )
+            if statistics.median(longitudes_validas) < 80:
+                raise ValueError(
+                    f"El archivo {path_obj.name} tiene mediana "
+                    f"{statistics.median(longitudes_validas)} nt y parece small RNA, no un transcriptoma."
+                )
 
             idx_path = transcript_index_path(user_id, path_obj.name)
             write_transcript_index(idx_path, index_rows)
@@ -507,29 +556,17 @@ def procesar_y_guardar_muestreo_input(
                 top_prefijo_conteo=top_pref_count,
             )
             db.add(reporte)
-            db.flush()
-
-            # Metadatos compactos en DB (sin secuencia)
-            batch = []
-            for row in index_rows:
-                batch.append(
-                    {
-                        "user_id": user_id,
-                        "transcriptome_id": reporte.id,
-                        "transcript_id": row["transcript_id"],
-                        "gene_id": row["gene_id"],
-                        "length_bp": row["length_bp"],
-                        "file_offset": row["file_offset"],
-                        "annotation": row["annotation"],
-                    }
-                )
-                if len(batch) >= 2000:
-                    db.bulk_insert_mappings(TranscriptRecord, batch)
-                    db.commit()
-                    batch = []
-            if batch:
-                db.bulk_insert_mappings(TranscriptRecord, batch)
-                db.commit()
+            db.commit()
+            # Los IDs quedan en el índice TSV. No se inserta una fila SQLite por transcrito:
+            # un cdna de ~46 mil secuencias bloqueaba el job sin devolver error.
+            set_job_progress(
+                user_id,
+                tipo_archivo,
+                90,
+                f"Índice escrito ({len(index_rows)} transcritos, pre_miRNA={pre_mirna_anotados})",
+                path_obj.name,
+                total_leidos,
+            )
 
             registros_guardados = len(longitudes_validas)
             structure_ok = True
@@ -547,12 +584,20 @@ def procesar_y_guardar_muestreo_input(
             if role == "mirna" and looks_like_mirna is False:
                 warn = " Advertencia: el perfil de longitudes no parece miRNA/sRNA típico."
             adapter_note = ""
-            if is_mirna and "trim_stats" in locals():
-                st = trim_stats.as_dict()
+            if is_mirna and "cutadapt_stats" in locals():
+                st = cutadapt_stats
                 adapter_note = (
-                    f" Adaptador={st.get('adapter_used')} backend={st.get('cutadapt_backend')}; "
-                    f"detectados={st.get('adapter_detected')}, recortados={st.get('trimmed')}, "
-                    f"cortos={st.get('discarded_too_short')}, largos={st.get('discarded_too_long')}."
+                    f" Cutadapt adaptador={st.get('adapter_used')}; "
+                    f"leídas={st.get('total_reads_processed')}, "
+                    f"con adaptador={st.get('reads_with_adapters')} "
+                    f"({st.get('reads_with_adapters_pct')}%), "
+                    f"escritas={st.get('reads_written')}, "
+                    f"cortas={st.get('too_short')}, largas={st.get('too_long')}."
+                )
+            if (not is_mirna) and "pre_mirna_anotados" in locals():
+                adapter_note = (
+                    f" pre_miRNA anotados en el transcriptoma={pre_mirna_anotados} "
+                    "(son precursores, no lecturas maduras de la entrada 1)."
                 )
             validation.detail = (
                 f"QC completo. Leídos={total_leidos}, descartados={descartados}, "
@@ -564,6 +609,8 @@ def procesar_y_guardar_muestreo_input(
         job_status.total_leidos = total_leidos
         job_status.validos_guardados = registros_guardados
         job_status.descartados = descartados
+        job_status.progress_pct = 100.0
+        job_status.progress_message = "Completado"
         db.commit()
 
         return {
@@ -579,11 +626,23 @@ def procesar_y_guardar_muestreo_input(
 
     except Exception as e:
         db.rollback()
+        job_status = (
+            db.query(PipelineJobStatus)
+            .filter_by(user_id=user_id, archivo=path_obj.name, tipo=tipo_archivo)
+            .first()
+        )
         if job_status:
             job_status.estado = "error"
             job_status.detalle_error = str(e)
+            job_status.progress_message = "Error"
             db.commit()
-        if "validation" in locals() and validation:
+        validation = (
+            db.query(ValidationReport)
+            .filter_by(user_id=user_id, filename=path_obj.name, role=role)
+            .order_by(ValidationReport.id.desc())
+            .first()
+        )
+        if validation:
             validation.status = "error"
             validation.detail = str(e)
             db.commit()

@@ -22,6 +22,7 @@ from app.models.models import (
 from app.services.binding_affinity import score_binding
 from app.services.database import SessionLocal
 from app.services.disk_store import load_transcript_gene_map, parse_gene_id_from_header
+from app.services.job_progress import set_job_progress
 from app.services.pmiren_label_index import lookup_pmiren_label
 
 # Límites para que el job termine en tiempo razonable (paso previo al ML)
@@ -66,6 +67,8 @@ def calcular_caracteristicas_streaming(
     max_pares_por_mirna: int = 5,
     max_transcripts_scan: int = MAX_TRANSCRIPTS_SCAN,
     gene_map: Optional[dict] = None,
+    user_id: Optional[int] = None,
+    job_tipo: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     miRNAs en memoria (acotados).
@@ -110,6 +113,13 @@ def calcular_caracteristicas_streaming(
                 break
 
             if scanned % PROGRESS_EVERY == 0:
+                if user_id and job_tipo:
+                    set_job_progress(
+                        user_id,
+                        job_tipo,
+                        min(95.0, 100.0 * scanned / max(max_transcripts_scan, 1)),
+                        f"Transcritos revisados {scanned}",
+                    )
                 filled = sum(1 for v in pares_por_mirna.values() if v >= max_pares_por_mirna)
                 print(
                     f"[interacciones] scan={scanned:,} pares={len(datos):,} "
@@ -374,7 +384,12 @@ def procesar_interacciones_background(user_id: int, transcriptome_id: int, max_p
             print(f"[interacciones] gene_map size={len(gene_map)}")
 
         df = calcular_caracteristicas_streaming(
-            lista_mirnas, t_path, max_pares_por_mirna, gene_map=gene_map
+            lista_mirnas,
+            t_path,
+            max_pares_por_mirna,
+            gene_map=gene_map,
+            user_id=user_id,
+            job_tipo=job_nombre,
         )
 
         db.query(InteractionCandidate).filter_by(

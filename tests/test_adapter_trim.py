@@ -1,9 +1,11 @@
 from app.services.adapter_trim import (
-    ADAPTER_ILLUMINA_SMALLRNA_3P,
-    TrimStats,
+    load_adapter_sequence,
     trim_3prime_adapter,
     trim_and_filter,
+    TrimStats,
 )
+
+ADAPTER_ILLUMINA_SMALLRNA_3P = load_adapter_sequence()
 
 
 def test_exact_adapter_trim():

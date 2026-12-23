@@ -323,6 +323,8 @@ class PipelineJobStatus(Base):
     validos_guardados = Column(Integer, default=0)
     descartados = Column(Integer, default=0)
     detalle_error = Column(Text, nullable=True)
+    progress_pct = Column(Float, default=0.0)
+    progress_message = Column(String(255), nullable=True)
     actualizado_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
 
     user = relationship("User", back_populates="job_statuses")

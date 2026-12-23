@@ -100,15 +100,23 @@ async def obtener_estado_interacciones_por_analisis(user_id: int, db: Session = 
             "user_id": user_id,
             "transcriptome_id": transcriptome_id,
             "mensaje": "Cálculo de interacciones en segundo plano...",
+            "progress_pct": job.progress_pct if job else 0,
+            "progress_message": job.progress_message if job else None,
         }
 
     if job.estado == "error":
-        return {
-            "status": "error",
-            "user_id": user_id,
-            "transcriptome_id": transcriptome_id,
-            "mensaje": job.detalle_error,
-        }
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(
+            status_code=422,
+            content={
+                "status": "error",
+                "error_code": 422,
+                "user_id": user_id,
+                "transcriptome_id": transcriptome_id,
+                "mensaje": job.detalle_error,
+            },
+        )
 
     total = (
         db.query(InteractionCandidate)

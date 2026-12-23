@@ -15,9 +15,10 @@ from app.api.v1.endpoints import (
 from app.core.config import VISUALS_DIR
 from app.models import models as _models  # noqa: F401  — registra tablas en Base.metadata
 from app.models.models import Base
-from app.services.database import engine
+from app.services.database import engine, ensure_sqlite_columns
 
 Base.metadata.create_all(bind=engine)
+ensure_sqlite_columns()
 
 app = FastAPI(
     title="Pipeline Bioinformático miRNA",

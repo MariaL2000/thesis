@@ -26,6 +26,8 @@ class JobStatusItem(BaseModel):
     validos_guardados: Optional[int] = None
     descartados: Optional[int] = None
     error: Optional[str] = None
+    progress_pct: Optional[float] = None
+    progress_message: Optional[str] = None
 
 
 class MirnaSummaryItem(BaseModel):
@@ -58,6 +60,8 @@ class ValidationStatusResponse(BaseModel):
     jobs: List[JobStatusItem] = []
     mirna_summary: Optional[MirnaSummaryItem] = None
     transcriptome_summary: Optional[TranscriptomeSummaryItem] = None
+    cutadapt: Optional[Dict[str, Any]] = None
+    error_code: Optional[int] = None
     next_steps: List[str] = []
 
 

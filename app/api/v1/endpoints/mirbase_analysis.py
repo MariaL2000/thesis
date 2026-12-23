@@ -87,10 +87,22 @@ def obtener_estadisticas_clasificacion(user_id: int, db: Session = Depends(get_d
     )
 
     if jobs_activos > 0:
+        job = (
+            db.query(PipelineJobStatus)
+            .filter(
+                PipelineJobStatus.user_id == user_id,
+                PipelineJobStatus.tipo == "miRBase Classification",
+                PipelineJobStatus.estado == "procesando",
+            )
+            .order_by(PipelineJobStatus.id.desc())
+            .first()
+        )
         return {
             "status": "cargando",
             "user_id": user_id,
             "mensaje": "Clasificación miRBase en segundo plano...",
+            "progress_pct": job.progress_pct if job else 0,
+            "progress_message": job.progress_message if job else None,
             "total_registros_analizados": 0,
             "indicadores_clave": {},
             "resumen_por_categoria": [],

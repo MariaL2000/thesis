@@ -1,6 +1,9 @@
+import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.core.config import DEFAULT_MAX_LEN_MIRNA, DEFAULT_MIN_LEN_MIRNA
@@ -57,6 +60,24 @@ def tarea_procesamiento_background(
             print(f"[BACKGROUND] OK {path_archivo}: {resultado}")
         except Exception as e:
             print(f"[BACKGROUND] Error {path_archivo}: {e}")
+            # procesar_* ya marca el job; si falló antes, el GET igual debe ver el error
+            from app.services.database import SessionLocal
+            from app.models.models import PipelineJobStatus as _Job
+
+            db_err = SessionLocal()
+            try:
+                job = (
+                    db_err.query(_Job)
+                    .filter_by(user_id=user_id, archivo=Path(path_archivo).name, tipo=tipo_archivo)
+                    .first()
+                )
+                if job and job.estado != "error":
+                    job.estado = "error"
+                    job.detalle_error = str(e)
+                    job.progress_message = "Error"
+                    db_err.commit()
+            finally:
+                db_err.close()
     print(f"[BACKGROUND] Finalizado user={user_id}")
 
 
@@ -159,8 +180,10 @@ def get_validation_status(user_id: int, db: Session = Depends(get_db)):
             next_steps=["POST /api/v1/upload-inputs/ con mirna_file y transcriptome_file"],
         )
 
-    pending = any(r.status in ("procesando", "validando") for r in reports)
-    has_error = any(r.status == "error" for r in reports)
+    pending = any(r.status in ("procesando", "validando") for r in reports) and not any(
+        j.estado == "error" for j in jobs
+    )
+    has_error = any(r.status == "error" for r in reports) or any(j.estado == "error" for j in jobs)
     both_done = (
         mirna_sum is not None
         and tr_sum is not None
@@ -173,7 +196,7 @@ def get_validation_status(user_id: int, db: Session = Depends(get_db)):
         next_steps = [f"GET /api/v1/validation-status/{user_id}"]
     elif has_error and not both_done:
         status = "error"
-        mensaje = "Al menos una entrada falló la validación. Revisa 'validaciones.detail'."
+        mensaje = "Al menos una entrada falló. Revisa 'validaciones.detail' y jobs.error."
         next_steps = ["Corrige los archivos y vuelve a subir con POST /upload-inputs/"]
     elif both_done:
         status = "completado"
@@ -188,10 +211,21 @@ def get_validation_status(user_id: int, db: Session = Depends(get_db)):
         mensaje = "Proceso parcial: falta completar alguna entrada."
         next_steps = [f"GET /api/v1/validation-status/{user_id}"]
 
-    return ValidationStatusResponse(
+    cutadapt_stats = None
+    if mirna_sum and mirna_sum.collapsed_path:
+        stats_path = Path(mirna_sum.collapsed_path).with_name(
+            Path(mirna_sum.collapsed_path).stem + "_adapter_qc.json"
+        )
+        if stats_path.exists():
+            cutadapt_stats = json.loads(stats_path.read_text(encoding="utf-8"))
+
+    error_code = 422 if status == "error" else None
+    payload = ValidationStatusResponse(
         status=status,
         user_id=user_id,
         mensaje=mensaje,
+        cutadapt=cutadapt_stats,
+        error_code=error_code,
         validaciones=[
             {
                 "role": r.role,
@@ -217,6 +251,8 @@ def get_validation_status(user_id: int, db: Session = Depends(get_db)):
                 "validos_guardados": j.validos_guardados,
                 "descartados": j.descartados,
                 "error": j.detalle_error,
+                "progress_pct": j.progress_pct,
+                "progress_message": j.progress_message,
             }
             for j in jobs
         ],
@@ -250,6 +286,9 @@ def get_validation_status(user_id: int, db: Session = Depends(get_db)):
         ),
         next_steps=next_steps,
     )
+    if error_code:
+        return JSONResponse(status_code=error_code, content=payload.model_dump(mode="json"))
+    return payload
 
 
 @router.get("/input-summary/{user_id}", response_model=InputSummaryResponse)

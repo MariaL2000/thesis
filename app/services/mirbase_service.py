@@ -10,6 +10,7 @@ from app.core.config import MIRBASE_MATURE_FILENAME, SEQUENCES_DIR
 from app.models.models import IdentifiedMirna, MirnaInputSummary, PipelineJobStatus
 from app.services.database import SessionLocal
 from app.services.disk_store import iter_collapsed_reads
+from app.services.job_progress import set_job_progress
 
 # Top-N novel por frecuencia a persistir (el resto queda solo en el TSV colapsado)
 MAX_NOVEL_TO_DB = 100
@@ -230,6 +231,13 @@ def procesar_clasificacion_desde_db_background(
                 seq_norm = seq.upper().replace("U", "T")
                 seq_u = seq_norm.replace("T", "U")
                 total_procesados += 1
+                if total_procesados % 500 == 0:
+                    set_job_progress(
+                        user_id,
+                        "miRBase Classification",
+                        min(95.0, 10 + total_procesados / 50),
+                        f"Comparando secuencia {total_procesados}",
+                    )
 
                 entry = (
                     seq_index.get(seq_norm)

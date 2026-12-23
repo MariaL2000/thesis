@@ -10,6 +10,11 @@ EXPORTS_DIR = DATA_DIR / "exports"
 # Referencia miRBase (no va a la DB)
 MIRBASE_MATURE_FILENAME = "mature.fa"
 
+# Adaptador 3' editable: cambiar la secuencia en este FASTA, sin tocar código
+ADAPTER_FASTA = DATA_DIR / "adapters" / "illumina_truseq_smallrna_3p.fa"
+ADAPTER_MAX_ERROR_RATE = 0.1
+ADAPTER_MIN_OVERLAP = 6
+
 # Límites de entrada
 MAX_FILE_SIZE_BYTES = 1 * 1024 * 1024 * 1024  # 1 GB por archivo
 # Extensiones compuestas válidas (orden: más específicas primero)
