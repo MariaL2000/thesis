@@ -14,7 +14,12 @@ from app.core.config import VISUALS_DIR
 from app.core.ml_features import FEATURE_COLS
 from app.models.models import InteractionCandidate, MLModelRun, PipelineJobStatus
 from app.services.database import SessionLocal
-from app.services.model_registry import ModelNotAvailableError, predict_proba_df, bundle_status
+from app.services.model_registry import (
+    ModelNotAvailableError,
+    bundle_status,
+    predict_proba_df,
+    production_eval_metrics,
+)
 from app.services.plots_service import generar_graficos_inferencia
 
 
@@ -82,12 +87,21 @@ def predecir_con_modelo_produccion_background(user_id: int, transcriptome_id: in
             r.model_version = version
         db.commit()
 
+        # Métricas del entrenamiento offline (test held-out). La inferencia no las recalcula:
+        # el análisis del usuario no trae etiquetas degradome.
+        eval_metrics = production_eval_metrics(version)
+        if eval_metrics.get("accuracy") is None or eval_metrics.get("f1_score") is None:
+            raise ModelNotAvailableError(
+                f"El artefacto {version} no tiene métricas de evaluación "
+                "(accuracy/f1). Vuelve a ejecutar scripts/train_offline.py."
+            )
+
         # Registrar corrida de inferencia (no entrenamiento)
         run = MLModelRun(
             user_id=user_id,
             transcriptome_id=transcriptome_id,
             model_version=version,
-            model_name=meta.get("model_name") or "production",
+            model_name=meta.get("model_name") or eval_metrics.get("model_name") or "production",
             training_dataset="offline_pmiren_production_artifact",
             features_used=json.dumps(meta.get("features") or FEATURE_COLS),
             hyperparameters=json.dumps(
@@ -95,14 +109,15 @@ def predecir_con_modelo_produccion_background(user_id: int, transcriptome_id: in
                     "mode": "inference_only",
                     "threshold": thr,
                     "label_provenance": status.get("label_provenance"),
+                    "metrics_source": "offline_test_set",
                 }
             ),
-            accuracy=None,
-            precision=None,
-            recall=None,
-            f1_score=None,
-            roc_auc=None,
-            pr_auc=None,
+            accuracy=eval_metrics["accuracy"],
+            precision=eval_metrics["precision"],
+            recall=eval_metrics["recall"],
+            f1_score=eval_metrics["f1_score"],
+            roc_auc=eval_metrics["roc_auc"],
+            pr_auc=eval_metrics["pr_auc"],
             plots_dir=str(VISUALS_DIR / f"user_{user_id}_run_{transcriptome_id}"),
             artifact_path=str(
                 (status.get("version") and f"data/models/production/{version}/model_bundle.joblib")

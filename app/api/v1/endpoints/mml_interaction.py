@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from app.models.models import MLModelRun, TranscriptomeReport, User
 from app.services.database import get_db
 from app.services.mml_service import predecir_con_modelo_produccion_background
-from app.services.model_registry import bundle_status, read_latest_metrics
+from app.services.model_registry import bundle_status, production_eval_metrics, read_latest_metrics
 
 router = APIRouter(prefix="/ml", tags=["Machine Learning"])
 
@@ -109,27 +109,41 @@ def obtener_metricas_ml(user_id: int, db: Session = Depends(get_db)):
             "offline_training": None,
         }
 
+    def _run_metrics(run: MLModelRun) -> dict:
+        accuracy = run.accuracy
+        precision = run.precision
+        recall = run.recall
+        f1_score = run.f1_score
+        roc_auc = run.roc_auc
+        pr_auc = run.pr_auc
+        if accuracy is None or f1_score is None:
+            offline_eval = production_eval_metrics(run.model_version)
+            accuracy = offline_eval.get("accuracy")
+            precision = offline_eval.get("precision")
+            recall = offline_eval.get("recall")
+            f1_score = offline_eval.get("f1_score")
+            roc_auc = offline_eval.get("roc_auc")
+            pr_auc = offline_eval.get("pr_auc")
+        return {
+            "model_version": run.model_version,
+            "model_name": run.model_name,
+            "transcriptome_id": run.transcriptome_id,
+            "training_dataset": run.training_dataset,
+            "features_used": run.features_used,
+            "accuracy": accuracy,
+            "precision": precision,
+            "recall": recall,
+            "f1_score": f1_score,
+            "roc_auc": roc_auc,
+            "pr_auc": pr_auc,
+            "trained_at": run.trained_at,
+            "plots_dir": run.plots_dir,
+            "mode": "inference" if (run.training_dataset or "").startswith("offline_") else "legacy",
+        }
+
     return {
         "status": "completado" if runs or offline else "pendiente",
         "user_id": user_id,
         "offline_training": offline,
-        "runs": [
-            {
-                "model_version": r.model_version,
-                "model_name": r.model_name,
-                "transcriptome_id": r.transcriptome_id,
-                "training_dataset": r.training_dataset,
-                "features_used": r.features_used,
-                "accuracy": r.accuracy,
-                "precision": r.precision,
-                "recall": r.recall,
-                "f1_score": r.f1_score,
-                "roc_auc": r.roc_auc,
-                "pr_auc": r.pr_auc,
-                "trained_at": r.trained_at,
-                "plots_dir": r.plots_dir,
-                "mode": "inference" if (r.training_dataset or "").startswith("offline_") else "legacy",
-            }
-            for r in runs
-        ],
+        "runs": [_run_metrics(r) for r in runs],
     }

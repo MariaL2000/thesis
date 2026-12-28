@@ -133,3 +133,53 @@ def read_latest_metrics() -> Optional[dict]:
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _as_float(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number:
+        return None
+    return number
+
+
+def production_eval_metrics(version: Optional[str] = None) -> dict[str, Any]:
+    """Métricas de evaluación del modelo de producción (conjunto de prueba offline).
+
+    El entrenamiento guarda `f1` y `average_precision`; la API y el PDF usan
+    `f1_score` y `pr_auc`. Esta función normaliza ambos nombres.
+    """
+    doc = read_latest_metrics() or {}
+    if version and doc.get("version") != version:
+        folder = PRODUCTION_DIR / version / "metrics.json"
+        if folder.exists():
+            doc = json.loads(folder.read_text(encoding="utf-8"))
+        else:
+            doc = {}
+    best = doc.get("best_model")
+    block = (doc.get("metrics") or {}).get(best) if best else None
+    if not isinstance(block, dict):
+        try:
+            bundle = load_bundle(version)
+            best = bundle.get("model_name")
+            block = (bundle.get("metrics") or {}).get(best) or {}
+            doc = {"version": bundle.get("version"), "best_model": best}
+        except ModelNotAvailableError:
+            block = {}
+    if not isinstance(block, dict):
+        block = {}
+    return {
+        "version": doc.get("version"),
+        "model_name": best,
+        "accuracy": _as_float(block.get("accuracy")),
+        "precision": _as_float(block.get("precision")),
+        "recall": _as_float(block.get("recall")),
+        "f1_score": _as_float(block.get("f1_score", block.get("f1"))),
+        "roc_auc": _as_float(block.get("roc_auc")),
+        "pr_auc": _as_float(block.get("pr_auc", block.get("average_precision"))),
+        "threshold": _as_float(block.get("threshold", doc.get("threshold"))),
+    }

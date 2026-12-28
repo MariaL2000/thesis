@@ -121,16 +121,27 @@ def main() -> None:
 
     gss = GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=42)
     train_idx, test_idx = next(gss.split(X, y, groups))
-    X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
-    y_train, y_test = y[train_idx], y[test_idx]
 
-    # Evitar overlap de miRNA entre train/test
-    overlap = set(groups[train_idx]) & set(groups[test_idx])
-    print(f"Split por mirna_id | train={len(train_idx)} test={len(test_idx)} | mirna overlap={len(overlap)}")
+    # Validación interna solo para elegir el umbral. El test no participa en esa decisión.
+    gss_val = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=42)
+    fit_rel, val_rel = next(gss_val.split(X.iloc[train_idx], y[train_idx], groups[train_idx]))
+    fit_idx = train_idx[fit_rel]
+    val_idx = train_idx[val_rel]
 
-    scaler = StandardScaler()
-    X_train_s = scaler.fit_transform(X_train)
-    X_test_s = scaler.transform(X_test)
+    X_fit, X_val, X_train, X_test = X.iloc[fit_idx], X.iloc[val_idx], X.iloc[train_idx], X.iloc[test_idx]
+    y_fit, y_val, y_train, y_test = y[fit_idx], y[val_idx], y[train_idx], y[test_idx]
+
+    overlap_test = set(groups[train_idx]) & set(groups[test_idx])
+    overlap_val = set(groups[fit_idx]) & set(groups[val_idx])
+    print(
+        f"Split por mirna_id | fit={len(fit_idx)} val={len(val_idx)} "
+        f"train={len(train_idx)} test={len(test_idx)} | "
+        f"overlap train/test={len(overlap_test)} fit/val={len(overlap_val)}"
+    )
+    if overlap_test or overlap_val:
+        raise SystemExit("ABORTADO: hay miRNA compartidos entre particiones.")
+    if len(np.unique(y_val)) < 2 or len(np.unique(y_test)) < 2:
+        raise SystemExit("ABORTADO: validación o prueba sin ambas clases; no se pueden calcular AUC/F1.")
 
     models = {
         "logistic_regression": LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42),
@@ -144,6 +155,22 @@ def main() -> None:
         ),
     }
 
+    # Umbral en validación, con el modelo ajustado solo en fit.
+    scaler_val = StandardScaler()
+    X_fit_s = scaler_val.fit_transform(X_fit)
+    X_val_s = scaler_val.transform(X_val)
+    thresholds = {}
+    for name, model in models.items():
+        model.fit(X_fit_s, y_fit)
+        proba_val = model.predict_proba(X_val_s)[:, 1]
+        thresholds[name] = choose_threshold(y_val, proba_val)
+        print(f"  {name}: umbral validación={thresholds[name]:.3f}")
+
+    # Modelo final: reajuste en todo el train (fit+val). Métricas solo en test.
+    scaler = StandardScaler()
+    X_train_s = scaler.fit_transform(X_train)
+    X_test_s = scaler.transform(X_test)
+
     results = {}
     fitted = {}
     for name, model in models.items():
@@ -151,17 +178,31 @@ def main() -> None:
         # para un pipeline homogéneo en producción.
         model.fit(X_train_s, y_train)
         proba = model.predict_proba(X_test_s)[:, 1]
-        thr = choose_threshold(y_test, proba)
+        thr = float(thresholds[name])
         pred = (proba >= thr).astype(int)
-        results[name] = {**_metrics(y_test, pred, proba), "threshold": thr}
+        block = {**_metrics(y_test, pred, proba), "threshold": thr}
+        # Alias que consume la API / PDF
+        block["f1_score"] = block["f1"]
+        block["pr_auc"] = block.get("average_precision")
+        if block.get("roc_auc") is None or block.get("f1") is None:
+            raise SystemExit(f"ABORTADO: métricas incompletas para {name}: {block}")
+        results[name] = block
         fitted[name] = model
-        print(f"  {name}: F1={results[name]['f1']:.3f} AP={results[name].get('average_precision', float('nan')):.3f}")
+        print(
+            f"  {name}: acc={block['accuracy']:.3f} prec={block['precision']:.3f} "
+            f"rec={block['recall']:.3f} F1={block['f1']:.3f} "
+            f"AUC={block.get('roc_auc', float('nan')):.3f} "
+            f"AP={block.get('average_precision', float('nan')):.3f}"
+        )
 
     # Baseline: predecir siempre la clase mayoritaria del train
     maj = int(pd.Series(y_train).mode().iloc[0])
     base_pred = np.full_like(y_test, maj)
     base_proba = np.full(len(y_test), float(maj))
-    results["majority_baseline"] = _metrics(y_test, base_pred, base_proba)
+    base = _metrics(y_test, base_pred, base_proba)
+    base["f1_score"] = base["f1"]
+    base["pr_auc"] = base.get("average_precision")
+    results["majority_baseline"] = base
 
     best_name = max(
         ("logistic_regression", "random_forest"),
@@ -180,7 +221,11 @@ def main() -> None:
         "miRTarBase": "not used in this version",
         "counts": {"positives": n_pos, "negatives": n_neg, "sources": sources},
         "excluded_features": ["seed_match"],
-        "split": "GroupShuffleSplit by mirna_id (test_size=0.25)",
+        "split": (
+            "GroupShuffleSplit by mirna_id: test_size=0.25 held-out; "
+            "threshold chosen on validation (20% of train groups); "
+            "metrics reported only on test"
+        ),
     }
 
     bundle = {

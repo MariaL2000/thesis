@@ -16,6 +16,36 @@ from app.core.config import EXPORTS_DIR, VISUALS_DIR
 from app.models.models import IdentifiedMirna, InteractionCandidate, MLModelRun, TranscriptomeReport, User
 from app.services.binding_affinity import describe_binding_frame
 from app.services.database import SessionLocal
+from app.services.model_registry import production_eval_metrics
+
+def _model_metrics_row(run: MLModelRun) -> dict:
+    """Usa las métricas guardadas en la corrida; si faltan, las del artefacto offline."""
+    row = {
+        "model_name": run.model_name,
+        "model_version": run.model_version,
+        "accuracy": run.accuracy,
+        "precision": run.precision,
+        "recall": run.recall,
+        "f1_score": run.f1_score,
+        "roc_auc": run.roc_auc,
+    }
+    if row["accuracy"] is not None and row["f1_score"] is not None:
+        return row
+    offline = production_eval_metrics(run.model_version)
+    if offline.get("accuracy") is None:
+        return row
+    row.update(
+        {
+            "model_name": row["model_name"] or offline.get("model_name"),
+            "accuracy": offline.get("accuracy"),
+            "precision": offline.get("precision"),
+            "recall": offline.get("recall"),
+            "f1_score": offline.get("f1_score"),
+            "roc_auc": offline.get("roc_auc"),
+        }
+    )
+    return row
+
 
 def _finite(value):
     if value is None:
@@ -109,15 +139,7 @@ def report_document(user_id: int) -> dict:
             "seed_match_fraction": _finite(stats.get("seed_match_fraction")),
             "model_version": latest_version,
             "models": [
-                {
-                    "model_name": r.model_name,
-                    "model_version": r.model_version,
-                    "accuracy": r.accuracy,
-                    "precision": r.precision,
-                    "recall": r.recall,
-                    "f1_score": r.f1_score,
-                    "roc_auc": r.roc_auc,
-                }
+                _model_metrics_row(r)
                 for r in runs
                 if latest_version is None or r.model_version == latest_version
             ],
