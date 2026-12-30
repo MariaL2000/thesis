@@ -10,6 +10,7 @@ from app.api.v1.endpoints import (
     mirbase_analysis,
     mml_interaction,
     report,
+    results,
     validation,
 )
 from app.core.config import VISUALS_DIR
@@ -53,6 +54,7 @@ app.include_router(
 app.include_router(mml_interaction.router, prefix="/api/v1", tags=["Machine Learning e Interacciones"])
 app.include_router(validation.router, prefix="/api/v1", tags=["Novelty score y validaciones"])
 app.include_router(report.router, prefix="/api/v1")
+app.include_router(results.router, prefix="/api/v1")
 
 
 @app.get("/")
